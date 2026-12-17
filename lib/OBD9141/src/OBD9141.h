@@ -117,12 +117,20 @@ class OBD9141{
 
         bool use_kwp_;
 
+        uint8_t intersymbol_wait_; // ms between request bytes, see setIntersymbolWait.
+
         bool initImpl(bool check_v1_v2);
     public:
         OBD9141();
 
         void begin(OBD_SERIAL_DATA_TYPE & serial_port, uint8_t rx_pin, uint8_t tx_pin);
         // begin method which allows setting the serial port and pins.
+
+        void setIntersymbolWait(uint8_t ms) { intersymbol_wait_ = ms; }
+        uint8_t getIntersymbolWait() const { return intersymbol_wait_; }
+        // Runtime override of OBD9141_INTERSYMBOL_WAIT (the gap between
+        // request bytes). The spec says 5 ms; many ECUs accept 0, which
+        // makes every request about 25-30 ms shorter.
 
 
         bool getCurrentPID(uint8_t pid, uint8_t return_length);

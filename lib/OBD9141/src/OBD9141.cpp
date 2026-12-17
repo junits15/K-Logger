@@ -4,7 +4,7 @@
 */
 #include "OBD9141.h"
 
-OBD9141::OBD9141(){};
+OBD9141::OBD9141() : use_kwp_(false), intersymbol_wait_(OBD9141_INTERSYMBOL_WAIT) {};
 
 void OBD9141::begin(OBD_SERIAL_DATA_TYPE & serial_port, uint8_t rx_pin, uint8_t tx_pin){
     this->serial = &serial_port;
@@ -68,7 +68,7 @@ void OBD9141::write(void* b, uint8_t len){
     for (uint8_t i=0; i < len ; i++){
         // OBD9141print("w: ");OBD9141println(reinterpret_cast<uint8_t*>(b)[i]);
         this->serial->write(reinterpret_cast<uint8_t*>(b)[i]);
-        delay(OBD9141_INTERSYMBOL_WAIT);
+        if (intersymbol_wait_) delay(intersymbol_wait_);
     }
     this->serial->setTimeout(OBD9141_REQUEST_ECHO_MS_PER_BYTE * len + OBD9141_WAIT_FOR_ECHO_TIMEOUT);
     uint8_t tmp[len]; // temporary variable to read into.
@@ -149,7 +149,7 @@ uint8_t OBD9141::request(void* request, uint8_t request_len){
 #endif
     for (uint8_t i=0; i < request_len+1 ; i++){
         this->serial->write(reinterpret_cast<uint8_t*>(buf)[i]);
-        delay(OBD9141_INTERSYMBOL_WAIT);
+        if (intersymbol_wait_) delay(intersymbol_wait_);
     }
 
     // next step, is to read the echo from the serial port.

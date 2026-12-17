@@ -14,31 +14,145 @@
 #include "board.h"
 #include "pids.h"
 
-// ---------------------------------------------------------------- config ----
+// =============================================================================
+// USER SETTINGS
+// Everything you are likely to change is in this block.
+// Pin assignments are in include/board.h. New OBD-II parameters go in include/pids.h.
+// =============================================================================
+
+// ---- What gets polled, and how often ---------------------------------------
+//
+// One "pass" reads each due parameter once and writes one CSV row. The rate shown on
+// screen (Hz) is passes per second, which is the update rate of the FAST parameters.
+//
+// FAST parameters are read on every pass. Every other K-line parameter in the log list is
+// SLOW: it is read on one pass out of SLOW_POLL_DIVIDER. The slow ones are spread across
+// the passes (not all bunched on the same pass) so every pass takes about the same time.
+//
+// The lambda inputs (LAMBDA_V, LAMBDA, AFR) come from the ADC, not the K-line. They cost
+// almost nothing, so they are always read on every pass and need not be listed here.
+//
+// A parameter is only logged if it is also listed in KCONFIG.TXT on the SD card.
+const char *const FAST_PARAM_NAMES[] = {"RPM", "Timing", "Throttle", "MAP"};
+constexpr uint8_t SLOW_POLL_DIVIDER = 3; // 1 = read everything every pass
+
+// What a SLOW parameter's CSV cell holds on the passes where it was not read:
+//   true  = repeat its latest reading (sample-and-hold; plots as a continuous line)
+//   false = leave the cell empty (only real readings appear in the file)
+// A failed read always leaves the cell empty.
+constexpr bool SLOW_PARAM_REPEAT_LAST = true;
+
+// Written to a new KCONFIG.TXT, and used when there is no SD card.
+// An existing KCONFIG.TXT is never overwritten: edit it, or delete it to get this list.
+const char *const DEFAULT_PARAM_NAMES[] = {
+    "RPM", "Timing", "Throttle", "MAP", "LAMBDA_V", "LAMBDA", "AFR", // fast
+    "Load", "STFT1", "LTFT1", "Speed", "Cool",                       // slow
+};
+
+// ---- K-line timing ---------------------------------------------------------
+//
+// Gap in ms between the bytes of each request. The ISO 9141-2 spec says 5 ms, which costs
+// about 30 ms per parameter. Many ECUs accept 0. Start fast; if the car never answers at the
+// fast setting, the logger automatically falls back to the safe setting until the next reboot
+// (the serial monitor prints "falling back" when that happens).
+constexpr uint8_t KLINE_FAST_INTERBYTE_MS = 0;
+constexpr uint8_t KLINE_SAFE_INTERBYTE_MS = 5;
+
+// Passes in a row with no good K-line reads before the link is treated as lost.
+constexpr uint8_t MAX_BAD_PASSES = 3;
+
+// ---- External lambda sensor (GPIO35) ----------------------------------------
+//
+// Sensor volts = ADC pin volts * LAMBDA_DIVIDER_RATIO (undoes any resistor divider).
+//   2.0 = equal-value 1:2 divider fitted (e.g. 10k sensor->GPIO35, 10k GPIO35->GND)
+//   1.0 = sensor wired straight to GPIO35 (no divider)
+// The divider is required: without it the ADC tops out at about 3.1 V (about lambda 1.09 on
+// the curve below), so leaner readings clip, and over about 3.6 V can damage the ESP32 pin.
+constexpr float LAMBDA_DIVIDER_RATIO = 2.0f;
+
+// ADC readings averaged per pass to reduce noise (each takes about 0.1 ms).
+constexpr uint8_t LAMBDA_ADC_SAMPLES = 8;
+
+// Sensor volts -> lambda curve from the wideband controller. Points must be in rising voltage
+// order; values in between are interpolated, values outside are clamped to the end points.
+struct LambdaCalibrationPoint {
+  float voltage;
+  float lambda;
+};
+constexpr LambdaCalibrationPoint LAMBDA_CALIBRATION[] = {
+    {0.500f, 0.741f}, {1.000f, 0.809f}, {1.500f, 0.876f}, {2.000f, 0.944f},
+    {2.500f, 1.011f}, {3.000f, 1.078f}, {3.500f, 1.146f}, {4.000f, 1.213f},
+    {4.500f, 1.281f}, {5.000f, 1.348f},
+};
+
+// AFR = lambda * stoichiometric ratio. 14.70 is gasoline; E85 is about 9.8.
+constexpr float STOICH_AFR = 14.70f;
+
+// ---- Screen -----------------------------------------------------------------
+//
+// Decimal places shown on screen. The SD log always keeps full resolution (K-line values to
+// tenths, volts and lambda to 3 places, AFR to 2).
+constexpr uint8_t SCREEN_DECIMALS_KLINE = 0;
+constexpr uint8_t SCREEN_DECIMALS_LAMBDA_V = 2;
+constexpr uint8_t SCREEN_DECIMALS_LAMBDA = 2;
+constexpr uint8_t SCREEN_DECIMALS_AFR = 1;
+
+constexpr uint8_t SCREEN_BRIGHTNESS = 255; // backlight, 0-255
+constexpr uint8_t LED_BRIGHTNESS = 128;    // onboard RGB status LED, 0-255
+
+// ---- SD card ----------------------------------------------------------------
+//
+// Rows are buffered in RAM and synced to the card on this interval. It is the most data lost
+// if power is cut while logging. Shorter = safer but more card writes.
+constexpr uint32_t SD_FLUSH_INTERVAL_MS = 2000;
+
+constexpr const char *CONFIG_FILENAME = "/KCONFIG.TXT";
+constexpr const char *SD_LOG_PREFIX = "KLOG_"; // files are KLOG_0.CSV, KLOG_1.CSV, ...
+constexpr const char *SD_LOG_SUFFIX = ".CSV";
+constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is unreliable
+
+// =============================================================================
+// END OF USER SETTINGS
+// =============================================================================
 
 constexpr uint8_t MAX_LOG_PARAMS = 20;
 constexpr uint8_t MAX_SHOWN_PARAMS = 12; // what fits on screen
-constexpr const char *CONFIG_FILENAME = "/KCONFIG.TXT";
-constexpr const char *SD_LOG_PREFIX = "KLOG_";
-constexpr const char *SD_LOG_SUFFIX = ".CSV";
+constexpr size_t SD_BLOCK_SIZE = 4096;   // write to the card in multiples of 512
+constexpr size_t LOG_LINE_MAX = 256;     // 10 digits + 20 params * 9 chars + slack
 
-constexpr uint8_t MAX_BAD_PASSES = 3;        // passes with zero good reads before link is lost
-constexpr uint32_t SD_FLUSH_INTERVAL_MS = 2000; // worst-case data lost on power cut
-constexpr size_t SD_BLOCK_SIZE = 4096;       // write to the card in multiples of 512
-constexpr size_t LOG_LINE_MAX = 192;         // 10 digits + 20 params * 7 chars + slack
-
-// Analog lambda input
-constexpr uint8_t LAMBDA_ADC_SAMPLES = 8; // averaged per row to reduce ADC noise
+constexpr uint8_t FAST_PARAM_COUNT = sizeof(FAST_PARAM_NAMES) / sizeof(FAST_PARAM_NAMES[0]);
+constexpr uint8_t DEFAULT_PARAM_COUNT =
+    sizeof(DEFAULT_PARAM_NAMES) / sizeof(DEFAULT_PARAM_NAMES[0]);
+constexpr uint8_t LAMBDA_CALIBRATION_SIZE =
+    sizeof(LAMBDA_CALIBRATION) / sizeof(LAMBDA_CALIBRATION[0]);
+static_assert(SLOW_POLL_DIVIDER >= 1, "SLOW_POLL_DIVIDER must be at least 1");
 
 const PidCatalogEntry *logPids[MAX_LOG_PARAMS];
 uint8_t logPidCount = 0;
+
+// Pass slot each parameter is read on: EVERY_PASS, or 0..SLOW_POLL_DIVIDER-1.
+constexpr uint8_t EVERY_PASS = 0xFF;
+uint8_t pollSlot[MAX_LOG_PARAMS];
+
+uint8_t screenDecimals(const PidCatalogEntry *entry) {
+  switch (entry->pid) {
+  case PID_ANALOG_LAMBDA:
+    return SCREEN_DECIMALS_LAMBDA_V;
+  case PID_ANALOG_LAMBDA_RATIO:
+    return SCREEN_DECIMALS_LAMBDA;
+  case PID_ANALOG_AFR:
+    return SCREEN_DECIMALS_AFR;
+  default:
+    return SCREEN_DECIMALS_KLINE;
+  }
+}
 
 // ---------------------------------------------------------- shared state ----
 
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
 struct SharedState {
-  int16_t values[MAX_LOG_PARAMS];
+  int32_t values[MAX_LOG_PARAMS]; // fixed point, see valueDecimals()
   bool valid[MAX_LOG_PARAMS];
   LinkState link;
   bool sdMounted;
@@ -68,6 +182,12 @@ SharedState snapshot() {
   return copy;
 }
 
+template <typename F> void updateShared(F fn) {
+  portENTER_CRITICAL(&sharedMux);
+  fn(shared);
+  portEXIT_CRITICAL(&sharedMux);
+}
+
 // ---------------------------------------------------------- config file ----
 
 void useBuiltInDefaultParams() {
@@ -93,7 +213,7 @@ void writeDefaultConfig() {
       const char *unit = PID_CATALOG[i].pid == PID_ANALOG_LAMBDA
                              ? "volts"
                              : (PID_CATALOG[i].pid == PID_ANALOG_LAMBDA_RATIO ? "lambda" : "AFR");
-      f.printf("# %-10s: GPIO35 analog, %s\\n", PID_CATALOG[i].name, unit);
+      f.printf("# %-10s: GPIO35 analog, %s\n", PID_CATALOG[i].name, unit);
       continue;
     }
     f.printf("# %-10s: 0x%02X : %u\n", PID_CATALOG[i].name, PID_CATALOG[i].pid,
@@ -102,10 +222,14 @@ void writeDefaultConfig() {
   f.println("#");
   f.println("# List one parameter name per line under [LOG], max 20.");
   f.println("# The first 12 are shown on screen; all are logged.");
-  f.println("# Fewer parameters = higher sample rate.");
-  f.println("# LAMBDA_V, LAMBDA and AFR use the external sensor on GPIO35.");
-  f.println("# LAMBDA/AFR use the 10-point 0-5 V to 0.50-1.50 lambda curve in pids.h.");
-  f.println("# AFR assumes gasoline stoichiometry (14.70:1); adjust the curve for your controller.");
+  f.print("# Read every pass:");
+  for (uint8_t i = 0; i < FAST_PARAM_COUNT; i++) {
+    f.printf(" %s", FAST_PARAM_NAMES[i]);
+  }
+  f.println(", LAMBDA_V, LAMBDA, AFR");
+  f.printf("# All other K-line parameters are read every %u passes.\n", SLOW_POLL_DIVIDER);
+  f.println("# Fewer K-line parameters = higher sample rate.");
+  f.println("# The fast list, lambda curve and other settings are at the top of src/main.cpp.");
   f.println();
   f.println("[LOG]");
   for (uint8_t i = 0; i < DEFAULT_PARAM_COUNT; i++) {
@@ -155,9 +279,47 @@ void parseConfigFile() {
   }
 }
 
+bool isFastParam(const PidCatalogEntry *entry) {
+  if (isAnalogPid(entry)) {
+    return true;
+  }
+  for (uint8_t i = 0; i < FAST_PARAM_COUNT; i++) {
+    if (strcasecmp(entry->name, FAST_PARAM_NAMES[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Assigns each slow parameter to one of the SLOW_POLL_DIVIDER pass slots, round-robin.
+void buildPollSchedule() {
+  for (uint8_t i = 0; i < FAST_PARAM_COUNT; i++) {
+    if (!findPidInCatalog(FAST_PARAM_NAMES[i])) {
+      Serial.printf("Settings: unknown fast parameter '%s'\n", FAST_PARAM_NAMES[i]);
+    }
+  }
+  uint8_t slowIndex = 0;
+  Serial.print("Poll: every pass:");
+  for (uint8_t i = 0; i < logPidCount; i++) {
+    if (isFastParam(logPids[i])) {
+      pollSlot[i] = EVERY_PASS;
+      Serial.printf(" %s", logPids[i]->name);
+    } else {
+      pollSlot[i] = slowIndex++ % SLOW_POLL_DIVIDER;
+    }
+  }
+  Serial.printf("\nPoll: every %u passes:", SLOW_POLL_DIVIDER);
+  for (uint8_t i = 0; i < logPidCount; i++) {
+    if (pollSlot[i] != EVERY_PASS) {
+      Serial.printf(" %s", logPids[i]->name);
+    }
+  }
+  Serial.println();
+}
+
 // Runs once at boot, before the logger task exists, so the SD card has one user.
 void loadConfig() {
-  bool mounted = SD.begin(PIN_SD_CS, SPI, 25000000);
+  bool mounted = SD.begin(PIN_SD_CS, SPI, SD_SPI_HZ);
   if (!mounted) {
     Serial.println("SD card: NOT FOUND (check card)");
     Serial.println("Config: using built-in defaults");
@@ -178,10 +340,49 @@ void loadConfig() {
     Serial.printf(" %s", logPids[i]->name);
   }
   Serial.println();
+  buildPollSchedule();
 
   portENTER_CRITICAL(&sharedMux);
   shared.sdMounted = mounted;
   portEXIT_CRITICAL(&sharedMux);
+}
+
+// ---------------------------------------------------------- lambda input ----
+
+// Returns the sensor voltage in millivolts, undoing the input divider.
+uint32_t readLambdaMilliVolts() {
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < LAMBDA_ADC_SAMPLES; i++) {
+    sum += analogReadMilliVolts(PIN_LAMBDA_ADC);
+  }
+  return (uint32_t)(sum * LAMBDA_DIVIDER_RATIO / LAMBDA_ADC_SAMPLES + 0.5f);
+}
+
+float lambdaFromVoltage(float voltage) {
+  if (voltage <= LAMBDA_CALIBRATION[0].voltage) {
+    return LAMBDA_CALIBRATION[0].lambda;
+  }
+  for (uint8_t i = 1; i < LAMBDA_CALIBRATION_SIZE; i++) {
+    const LambdaCalibrationPoint &lower = LAMBDA_CALIBRATION[i - 1];
+    const LambdaCalibrationPoint &upper = LAMBDA_CALIBRATION[i];
+    if (voltage <= upper.voltage) {
+      return lower.lambda + (voltage - lower.voltage) * (upper.lambda - lower.lambda) /
+                                (upper.voltage - lower.voltage);
+    }
+  }
+  return LAMBDA_CALIBRATION[LAMBDA_CALIBRATION_SIZE - 1].lambda;
+}
+
+// Value of an analog pseudo-PID in its fixed-point form (see valueDecimals()).
+int32_t analogValue(const PidCatalogEntry *entry, uint32_t milliVolts) {
+  if (entry->pid == PID_ANALOG_LAMBDA) {
+    return (int32_t)milliVolts;
+  }
+  float lambda = lambdaFromVoltage(milliVolts / 1000.0f);
+  if (entry->pid == PID_ANALOG_AFR) {
+    return (int32_t)(lambda * STOICH_AFR * 100.0f + 0.5f);
+  }
+  return (int32_t)(lambda * 1000.0f + 0.5f);
 }
 
 // ------------------------------------------------------------ logger core ----
@@ -192,11 +393,9 @@ char sdBuf[SD_BLOCK_SIZE + LOG_LINE_MAX];
 size_t sdLen = 0;
 uint32_t lastSdFlush = 0;
 
-template <typename F> void updateShared(F fn) {
-  portENTER_CRITICAL(&sharedMux);
-  fn(shared);
-  portEXIT_CRITICAL(&sharedMux);
-}
+// Latest reading of each parameter, owned by the logger task.
+int32_t lastValue[MAX_LOG_PARAMS];
+bool lastValid[MAX_LOG_PARAMS];
 
 uint16_t findNextLogNumber() {
   int32_t highest = -1;
@@ -260,7 +459,7 @@ void startLogging() {
   bool mounted = snapshot().sdMounted;
   if (!mounted) {
     SD.end();
-    mounted = SD.begin(PIN_SD_CS, SPI, 25000000);
+    mounted = SD.begin(PIN_SD_CS, SPI, SD_SPI_HZ);
   }
   if (!mounted) {
     Serial.println("SD init: FAILED, cannot log");
@@ -331,61 +530,57 @@ void appendRow(const char *line, size_t n) {
   }
 }
 
-// Returns the lambda sensor voltage in millivolts, undoing the input divider.
-uint32_t readLambdaMilliVolts() {
-  uint32_t sum = 0;
-  for (uint8_t i = 0; i < LAMBDA_ADC_SAMPLES; i++) {
-    sum += analogReadMilliVolts(PIN_LAMBDA_ADC);
-  }
-  return sum / LAMBDA_ADC_SAMPLES * LAMBDA_DIVIDER_RATIO;
-}
+struct PassResult {
+  uint8_t attempted; // K-line reads tried this pass
+  uint8_t good;      // ... and answered correctly
+};
 
-// Polls every PID once. Returns the number of successful K-line reads.
-uint8_t pollOnce() {
+// Reads every parameter due on this pass and logs one row.
+PassResult pollOnce(uint32_t passIndex) {
   char line[LOG_LINE_MAX];
   size_t n = snprintf(line, sizeof(line), "%lu", (unsigned long)millis());
-  uint8_t good = 0;
-  uint32_t lambdaVoltage = 0;
-  bool lambdaVoltageRead = false;
+  PassResult result = {0, 0};
+  const uint8_t slot = passIndex % SLOW_POLL_DIVIDER;
+  uint32_t lambdaMilliVolts = 0;
+  bool lambdaRead = false;
 
   for (uint8_t i = 0; i < logPidCount; i++) {
-    line[n++] = ',';
-    if (isAnalogPid(logPids[i])) {
+    const PidCatalogEntry *entry = logPids[i];
+    bool fresh = false;
+
+    if (isAnalogPid(entry)) {
       // Not a K-line read, so it doesn't count toward link health.
-      if (!lambdaVoltageRead) {
-        lambdaVoltage = readLambdaMilliVolts();
-        lambdaVoltageRead = true;
+      if (!lambdaRead) {
+        lambdaMilliVolts = readLambdaMilliVolts();
+        lambdaRead = true;
       }
-      uint16_t lambdaMilli = lambdaMilliFromVoltage(lambdaVoltage);
-      int16_t value = (int16_t)lambdaVoltage;
-      if (logPids[i]->pid == PID_ANALOG_LAMBDA_RATIO) {
-        value = (int16_t)lambdaMilli;
-      } else if (logPids[i]->pid == PID_ANALOG_AFR) {
-        value = (int16_t)((lambdaMilli * (uint32_t)GASOLINE_STOICH_AFR_CENTI + 500) / 1000);
+      lastValue[i] = analogValue(entry, lambdaMilliVolts);
+      lastValid[i] = true;
+      fresh = true;
+    } else if (pollSlot[i] == EVERY_PASS || pollSlot[i] == slot) {
+      // The UART read blocks in FreeRTOS while waiting for the ECU, so no extra yield is needed.
+      result.attempted++;
+      fresh = true;
+      lastValid[i] = obd.getCurrentPID(entry->pid, entry->len);
+      if (lastValid[i]) {
+        uint16_t raw = (entry->len == 2) ? obd.readUint16() : obd.readUint8();
+        lastValue[i] = scalePidTenths(entry->pid, raw);
+        result.good++;
       }
-      n += formatPidValue(logPids[i], value, line + n, sizeof(line) - n, 3);
-      portENTER_CRITICAL(&sharedMux);
-      shared.values[i] = value;
-      shared.valid[i] = true;
-      portEXIT_CRITICAL(&sharedMux);
-      continue;
     }
-    if (obd.getCurrentPID(logPids[i]->pid, logPids[i]->len)) {
-      uint16_t raw = (logPids[i]->len == 2) ? obd.readUint16() : obd.readUint8();
-      int16_t value = scalePid(logPids[i]->pid, raw);
-      n += snprintf(line + n, sizeof(line) - n, "%d", value);
-      good++;
+
+    if (fresh) {
       portENTER_CRITICAL(&sharedMux);
-      shared.values[i] = value;
-      shared.valid[i] = true;
-      portEXIT_CRITICAL(&sharedMux);
-    } else {
-      portENTER_CRITICAL(&sharedMux);
-      shared.valid[i] = false;
+      shared.values[i] = lastValue[i];
+      shared.valid[i] = lastValid[i];
       portEXIT_CRITICAL(&sharedMux);
     }
-    // The UART read loop busy-waits; yield so the idle task and watchdog stay happy.
-    vTaskDelay(1);
+
+    line[n++] = ',';
+    if (lastValid[i] && (fresh || SLOW_PARAM_REPEAT_LAST)) {
+      uint8_t d = valueDecimals(entry);
+      n += formatFixed(lastValue[i], d, d, line + n, sizeof(line) - n);
+    }
   }
   line[n++] = '\n';
 
@@ -395,13 +590,15 @@ uint8_t pollOnce() {
       appendRow(line, n);
     }
   }
-  return good;
+  return result;
 }
 
 void loggerTask(void *) {
   obd.begin(Serial1, PIN_KLINE_RX, PIN_KLINE_TX);
+  uint8_t interbyteMs = KLINE_FAST_INTERBYTE_MS;
 
   for (;;) {
+    obd.setIntersymbolWait(interbyteMs);
     updateShared([](SharedState &s) { s.link = LinkState::Connecting; });
     Serial.println("K-line: initializing (5-baud init, takes a few seconds)...");
     if (!obd.init()) {
@@ -410,11 +607,14 @@ void loggerTask(void *) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
-    Serial.println("K-line: link ESTABLISHED");
+    Serial.printf("K-line: link ESTABLISHED (inter-byte gap %u ms)\n", interbyteMs);
     updateShared([](SharedState &s) { s.link = LinkState::Ok; });
 
+    memset(lastValid, 0, sizeof(lastValid));
     uint8_t badPasses = 0;
     uint16_t passes = 0;
+    uint32_t passIndex = 0;
+    bool anyGood = false;
     uint32_t rateStart = millis();
 
     for (;;) {
@@ -423,13 +623,19 @@ void loggerTask(void *) {
         serviceLoggingRequest();
       }
 
-      if (pollOnce() == 0) {
+      PassResult r = pollOnce(passIndex++);
+      if (r.good > 0) {
+        anyGood = true;
+      }
+      if (r.attempted > 0 && r.good == 0) {
         if (++badPasses >= MAX_BAD_PASSES) {
           break;
         }
       } else {
         badPasses = 0;
       }
+      // Lets the idle task run (watchdog) even if a pass made no blocking K-line reads.
+      vTaskDelay(1);
 
       passes++;
       uint32_t now = millis();
@@ -443,6 +649,11 @@ void loggerTask(void *) {
     }
 
     Serial.println("K-line: link LOST, will retry");
+    if (!anyGood && interbyteMs < KLINE_SAFE_INTERBYTE_MS) {
+      interbyteMs = KLINE_SAFE_INTERBYTE_MS;
+      Serial.printf("K-line: no answers at fast timing, falling back to %u ms inter-byte gap\n",
+                    interbyteMs);
+    }
     if (logFile) {
       SdLock lock;
       stopLogging(false);
@@ -486,7 +697,7 @@ void sdMonitorTask(void *) {
     } else if (millis() - lastRemount >= SD_REMOUNT_INTERVAL_MS) {
       lastRemount = millis();
       SD.end();
-      if (SD.begin(PIN_SD_CS, SPI, 25000000)) {
+      if (SD.begin(PIN_SD_CS, SPI, SD_SPI_HZ)) {
         Serial.println("SD card: inserted");
         updateShared([](SharedState &s) {
           s.sdMounted = true;
@@ -511,6 +722,7 @@ constexpr int16_t CELL_H = 34;
 constexpr int16_t GRID_Y = STATUS_H + 4;
 constexpr int16_t BUTTON_Y = 264;
 constexpr int16_t BUTTON_H = 52;
+constexpr size_t CELL_TEXT_MAX = 12;
 
 constexpr uint16_t C_BG = 0x0000;
 constexpr uint16_t C_CELL = 0x10A2;
@@ -563,23 +775,17 @@ void drawStatus(const SharedState &s) {
   statusSpr.pushSprite(0, 0);
 }
 
-void drawCell(uint8_t i, int16_t value, bool valid) {
+void drawCell(uint8_t i, const char *text, bool valid) {
   cellSpr.fillSprite(C_CELL);
   cellSpr.setFont(&fonts::Font2);
   cellSpr.setTextColor(C_DIM);
   cellSpr.setTextDatum(lgfx::middle_left);
   cellSpr.drawString(logPids[i]->name, 6, CELL_H / 2);
 
-  char buf[12];
-  if (valid) {
-    formatPidValue(logPids[i], value, buf, sizeof(buf), 2);
-  } else {
-    strcpy(buf, "--");
-  }
   cellSpr.setFont(&fonts::Font4);
   cellSpr.setTextColor(valid ? C_TEXT : C_DIM);
   cellSpr.setTextDatum(lgfx::middle_right);
-  cellSpr.drawString(buf, CELL_W - 6, CELL_H / 2);
+  cellSpr.drawString(text, CELL_W - 6, CELL_H / 2);
 
   int16_t x = (i % 2) * CELL_W;
   int16_t y = GRID_Y + (i / 2) * (CELL_H + 2);
@@ -602,6 +808,8 @@ void drawButton(bool linkOk, bool requested) {
 uint8_t shownCount() { return min<uint8_t>(logPidCount, MAX_SHOWN_PARAMS); }
 
 SharedState lastDrawn;
+char lastCellText[MAX_SHOWN_PARAMS][CELL_TEXT_MAX];
+bool lastCellValid[MAX_SHOWN_PARAMS];
 bool lastRequested = false;
 bool firstDraw = true;
 
@@ -618,10 +826,19 @@ void renderIfChanged() {
     drawStatus(s);
   }
 
+  // Redraw a cell only when its on-screen text changes, not on every tenth.
   for (uint8_t i = 0; i < shownCount(); i++) {
-    if (firstDraw || s.valid[i] != lastDrawn.valid[i] ||
-        (s.valid[i] && s.values[i] != lastDrawn.values[i])) {
-      drawCell(i, s.values[i], s.valid[i]);
+    char text[CELL_TEXT_MAX];
+    if (s.valid[i]) {
+      formatFixed(s.values[i], valueDecimals(logPids[i]), screenDecimals(logPids[i]), text,
+                  sizeof(text));
+    } else {
+      strcpy(text, "--");
+    }
+    if (firstDraw || s.valid[i] != lastCellValid[i] || strcmp(text, lastCellText[i]) != 0) {
+      drawCell(i, text, s.valid[i]);
+      strlcpy(lastCellText[i], text, sizeof(lastCellText[i]));
+      lastCellValid[i] = s.valid[i];
     }
   }
 
@@ -659,8 +876,6 @@ constexpr uint32_t LED_PWM_FREQ = 5000;
 constexpr uint8_t LED_CH_R = 0; // LovyanGFX's backlight uses channel 7
 constexpr uint8_t LED_CH_G = 1;
 constexpr uint8_t LED_CH_B = 2;
-constexpr uint8_t LED_BRIGHTNESS = 128; // out of 255
-constexpr uint8_t SCREEN_BRIGHTNESS = 255;
 
 struct Rgb {
   uint8_t r, g, b;
@@ -727,7 +942,7 @@ void setup() {
   buttonSpr.setColorDepth(16);
   buttonSpr.createSprite(SCREEN_W, BUTTON_H);
 
-  // 11 dB attenuation covers the 0-2.5 V divided lambda signal.
+  // 11 dB attenuation covers roughly 0-3.1 V at the pin.
   pinMode(PIN_LAMBDA_ADC, INPUT);
   analogSetPinAttenuation(PIN_LAMBDA_ADC, ADC_11db);
 

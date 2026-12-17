@@ -27,9 +27,9 @@ constexpr uint8_t PIN_LED_R = 4;
 constexpr uint8_t PIN_LED_G = 16;
 constexpr uint8_t PIN_LED_B = 17;
 
-// External lambda sensor (0-5 V) through a 1:2 divider into ADC1 (input-only pin).
+// External lambda sensor input on ADC1 (input-only pin). The divider ratio is a user
+// setting at the top of src/main.cpp.
 constexpr uint8_t PIN_LAMBDA_ADC = 35;
-constexpr uint32_t LAMBDA_DIVIDER_RATIO = 2; // sensor volts = pin volts * ratio
 
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ST7789 _panel;
