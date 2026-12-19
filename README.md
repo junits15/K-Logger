@@ -1,0 +1,141 @@
+# K-Line Logger (ESP32)
+
+A standalone OBD-II data logger for cars that use the ISO 9141-2 K-line. It runs on a
+JC2432W328C board ("Cheap Yellow Display": ESP32, 2.8" ST7789 touchscreen, microSD) and does
+three things:
+
+- polls engine parameters over the K-line
+- reads an external wideband lambda sensor through the ADC
+- shows live values on screen and logs them to CSV on the SD card
+
+## Hardware
+
+| Part | Notes |
+| --- | --- |
+| JC2432W328C | ESP32, 240x320 ST7789 display, CST820 touch, microSD slot, RGB LED |
+| L9637D K-line transceiver | On UART1: RX on GPIO22, TX on GPIO21 |
+| Wideband lambda controller (optional) | 0-5 V analog output to GPIO35 through a 1:2 resistor divider |
+| microSD card | Holds the config file and the logs |
+
+The full pin map is in [include/board.h](include/board.h).
+
+> **Lambda input:** fit the divider (for example 10k from the sensor to GPIO35 and 10k from
+> GPIO35 to GND). Without it, readings clip at about 3.1 V (about lambda 1.09), and more than
+> about 3.6 V can damage the pin.
+
+## Building and flashing
+
+This is a [PlatformIO](https://platformio.org/) project. The `lovyan03/LovyanGFX` dependency
+downloads automatically. The OBD9141 library is vendored in `lib/`.
+
+```powershell
+pio run -t upload
+```
+
+```powershell
+pio device monitor
+```
+
+The serial monitor runs at 115200 baud and reports the SD card state, the config,
+K-line init and link status, and passes per second.
+
+## Using it
+
+1. Insert an SD card and connect to the car's OBD port with the ignition on.
+2. The logger runs the 5-baud K-line init, which takes a few seconds, and retries until the ECU answers.
+3. When the link is up, tap the button at the bottom of the screen to start logging. Tap it again to stop and close the file.
+
+The screen shows the first 12 parameters, link and SD status, the current log file name, and
+the update rate in Hz.
+
+### Status LED
+
+| Colour | Meaning |
+| --- | --- |
+| Red | No K-line link |
+| Yellow | K-line is up, but there is no SD card or the last write failed |
+| Amber | Ready: K-line and SD card are up, logging not started |
+| Green | Logging |
+
+## Configuration
+
+### SD card: `KCONFIG.TXT`
+
+On first boot with a card inserted, the logger writes `KCONFIG.TXT` to the card. The file lists
+every available parameter in its comments. List the parameters to log under `[LOG]`, one per
+line, up to 20:
+
+```
+[LOG]
+RPM
+Timing
+Throttle
+MAP
+LAMBDA_V
+LAMBDA
+AFR
+Load
+STFT1
+LTFT1
+Speed
+Cool
+```
+
+Available parameters:
+
+- **K-line:** `Load`, `Cool`, `STFT1`, `LTFT1`, `STFT2`, `LTFT2`, `MAP`, `RPM`, `Speed`,
+  `Timing`, `IAT`, `MAF`, `Throttle`
+- **Analog (GPIO35):** `LAMBDA_V` (sensor volts), `LAMBDA`, `AFR`
+
+The logger never overwrites an existing `KCONFIG.TXT`. To get the default list back, delete the
+file and reboot. With no card, the logger uses the built-in defaults.
+
+### Firmware settings
+
+Everything else you are likely to change is in the **USER SETTINGS** block at the top of
+[src/main.cpp](src/main.cpp):
+
+- **Polling:** `FAST_PARAM_NAMES` are read every pass (default RPM, Timing, Throttle, MAP).
+  Other K-line parameters are read once every `SLOW_POLL_DIVIDER` passes, spread out so every
+  pass takes about the same time. Analog inputs are read every pass.
+- **K-line timing:** the gap between request bytes starts at 0 ms. If the ECU never answers,
+  the logger falls back to the 5 ms the spec calls for until the next reboot.
+- **Lambda:** the divider ratio, the voltage-to-lambda calibration table for your wideband
+  controller, and the stoichiometric AFR (14.70 for gasoline).
+- **Screen:** decimal places shown, backlight and LED brightness.
+- **SD:** flush interval (the most data lost on a power cut), file name prefix, and SPI speed.
+
+To add a new Mode 01 PID, add a row to `PID_CATALOG` in [include/pids.h](include/pids.h) and
+its formula to `scalePidTenths()`.
+
+## Log format
+
+Each logging session creates a new file, `KLOG_0.CSV`, `KLOG_1.CSV` and so on. The first
+column is `millis` (milliseconds since boot, since the board has no real-time clock). After
+that comes one column per configured parameter. An example with made-up values:
+
+```
+millis,RPM,Timing,Throttle,MAP,LAMBDA_V,LAMBDA,AFR,Load,STFT1,LTFT1,Speed,Cool
+48211,812.5,9.0,14.1,34.0,2.465,1.006,14.79,21.6,-1.6,2.3,0.0,88.0
+```
+
+- K-line values are logged to tenths. Lambda volts and lambda are logged to 3 decimal places,
+  and AFR to 2.
+- A slow parameter repeats its last reading on passes where it was not read
+  (`SLOW_PARAM_REPEAT_LAST`). A failed read leaves its cell empty.
+
+## How it works
+
+- **Core 0** runs the logger task (K-line polling and SD writes) and an SD monitor task that
+  detects card removal and insertion.
+- **Core 1** runs the Arduino loop: display, touch and the status LED.
+- The two sides share only a small snapshot behind a spinlock, plus a "logging requested" flag.
+
+K-line communication uses Ivor Wanders'
+[OBD9141](https://github.com/iwanders/OBD9141) library, modified to set the
+inter-byte gap at runtime.
+
+## Notes
+
+[NOTES_bmw_kline.md](NOTES_bmw_kline.md) covers polling-rate analysis and plans for reading
+manufacturer-specific (BMW/Mini KWP2000) data beyond standard Mode 01 PIDs.
