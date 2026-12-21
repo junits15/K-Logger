@@ -2,11 +2,12 @@
 
 A standalone OBD-II data logger for cars that use the ISO 9141-2 K-line. It runs on a
 JC2432W328C board ("Cheap Yellow Display": ESP32, 2.8" ST7789 touchscreen, microSD) and does
-three things:
+four things:
 
 - polls engine parameters over the K-line
 - reads an external wideband lambda sensor through the ADC
 - shows live values on screen and logs them to CSV on the SD card
+- reads and clears diagnostic trouble codes
 
 ## Hardware
 
@@ -48,6 +49,23 @@ K-line init and link status, and passes per second.
 The screen shows the first 12 parameters, link and SD status, the current log file name, and
 the update rate in Hz.
 
+### Modes
+
+Tap **MENU** at the top right to switch between logging and code scanning. The unit always
+boots into logging mode. Switching to code scanning stops and closes the current log.
+
+### Code scan mode
+
+The codes are read as soon as you enter the mode. **READ** reads them again. Stored codes are
+shown in red and pending codes (seen, but not confirmed yet) in yellow. If there are more than
+8, tap the list for the next page. The state of the check-engine light is at the top.
+
+**CLEAR** asks for confirmation first, because it also erases the freeze-frame data and the
+emissions readiness monitors. Clear with the ignition on and the engine off. The codes are read
+back afterwards, so what you see is what the ECU still holds.
+
+"READ FAILED" means the ECU did not answer. It is never shown as "NO CODES".
+
 ### Status LED
 
 | Colour | Meaning |
@@ -56,6 +74,7 @@ the update rate in Hz.
 | Yellow | K-line is up, but there is no SD card or the last write failed |
 | Amber | Ready: K-line and SD card are up, logging not started |
 | Green | Logging |
+| Blue | Code scan mode, K-line is up |
 
 ## Configuration
 
@@ -129,7 +148,8 @@ millis,RPM,Timing,Throttle,MAP,LAMBDA_V,LAMBDA,AFR,Load,STFT1,LTFT1,Speed,Cool
 - **Core 0** runs the logger task (K-line polling and SD writes) and an SD monitor task that
   detects card removal and insertion.
 - **Core 1** runs the Arduino loop: display, touch and the status LED.
-- The two sides share only a small snapshot behind a spinlock, plus a "logging requested" flag.
+- The two sides share only a small snapshot behind a spinlock, plus the mode and the
+  requests made with the touch buttons.
 
 K-line communication uses Ivor Wanders'
 [OBD9141](https://github.com/iwanders/OBD9141) library, modified to set the
