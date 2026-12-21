@@ -1048,7 +1048,7 @@ void drawCodesBody(const SharedState &s) {
     bool ok = c.clearResult == ClearResult::Accepted;
     lcd.setTextDatum(lgfx::middle_center);
     lcd.setTextColor(ok ? C_GOOD : C_BAD);
-    lcd.drawString(ok ? "Clear accepted by ECU" : "CLEAR FAILED - engine off?", SCREEN_W / 2, 252);
+    lcd.drawString(ok ? "Clear accepted by ECU" : "CLEAR FAILED - try engine off", SCREEN_W / 2, 252);
   }
 
   switch (c.state) {
