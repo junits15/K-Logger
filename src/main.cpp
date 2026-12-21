@@ -2,8 +2,8 @@
 //
 // Core 0: logger task  - K-line polling and SD writes (never touches the display).
 // Core 1: Arduino loop - display and touch (never touches the K-line or SD card).
-// The two sides only share a small snapshot guarded by a spinlock, plus a
-// "logging requested" flag set by the touch button.
+// The two sides only share a small snapshot guarded by a spinlock, plus the mode and the
+// requests set by the touch buttons.
 
 #include <Arduino.h>
 #include <OBD9141.h>
@@ -12,6 +12,7 @@
 #include <atomic>
 
 #include "board.h"
+#include "dtc.h"
 #include "pids.h"
 
 // =============================================================================
@@ -151,6 +152,20 @@ uint8_t screenDecimals(const PidCatalogEntry *entry) {
 
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
+// The unit always boots into Logging.
+enum class AppMode : uint8_t { Logging, Codes };
+
+enum class ScanState : uint8_t { Waiting, Reading, Clearing, Done, Failed };
+enum class ClearResult : uint8_t { None, Accepted, Failed };
+
+struct CodesState {
+  ScanState state;
+  ClearResult clearResult; // of the last clear since entering code mode
+  bool statusKnown;        // status holds a reading
+  MonitorStatus status;
+  DtcScan scan; // meaningful when state is Done
+};
+
 struct SharedState {
   int32_t values[MAX_LOG_PARAMS]; // fixed point, see valueDecimals()
   bool valid[MAX_LOG_PARAMS];
@@ -160,6 +175,7 @@ struct SharedState {
   bool logging;   // file is open and receiving rows
   uint16_t passesPerSec;
   char logName[20];
+  CodesState codes;
 };
 
 // Only the logger task and the SD monitor task touch the card; this serializes them.
@@ -173,6 +189,9 @@ struct SdLock {
 SharedState shared = {};
 portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
 std::atomic<bool> loggingRequested{false};
+std::atomic<AppMode> appMode{AppMode::Logging};
+std::atomic<bool> scanRequested{false};
+std::atomic<bool> clearRequested{false};
 
 SharedState snapshot() {
   SharedState copy;
@@ -497,7 +516,7 @@ void startLogging() {
 
 // Applies the UI's start/stop request; only called while the K-line is up.
 void serviceLoggingRequest() {
-  bool wanted = loggingRequested;
+  bool wanted = loggingRequested && appMode == AppMode::Logging;
   bool active = logFile;
   if (wanted && !active) {
     startLogging();
@@ -593,9 +612,96 @@ PassResult pollOnce(uint32_t passIndex) {
   return result;
 }
 
+// How often code mode checks in with the ECU. The link drops after 5 s without a request.
+constexpr uint32_t CODES_KEEPALIVE_MS = 1000;
+uint32_t lastKeepalive = 0;
+
+void setScanState(ScanState state) {
+  updateShared([&](SharedState &s) { s.codes.state = state; });
+}
+
+bool refreshMonitorStatus(MonitorStatus &status) {
+  bool ok = readMonitorStatus(Serial1, obd.getIntersymbolWait(), status);
+  lastKeepalive = millis();
+  updateShared([&](SharedState &s) {
+    s.codes.statusKnown = ok;
+    s.codes.status = status;
+  });
+  return ok;
+}
+
+// Reads all codes and publishes them. Returns whether the ECU answered.
+bool runScan() {
+  Serial.println("Codes: reading...");
+  setScanState(ScanState::Reading);
+  MonitorStatus status = {};
+  bool statusOk = refreshMonitorStatus(status);
+  DtcScan scan = {};
+  bool ok = scanDtcs(Serial1, obd.getIntersymbolWait(), statusOk ? &status : nullptr, scan);
+  updateShared([&](SharedState &s) {
+    s.codes.scan = scan;
+    s.codes.state = ok ? ScanState::Done : ScanState::Failed;
+  });
+  if (!ok) {
+    Serial.println("Codes: read FAILED");
+    return statusOk;
+  }
+  Serial.printf("Codes: %u stored, %u pending%s\n", scan.stored, scan.pending,
+                scan.incomplete ? " (ECU reports more stored codes than it sent)" : "");
+  for (uint8_t i = 0; i < scan.kept; i++) {
+    char code[6];
+    formatDtc(scan.codes[i], code);
+    Serial.printf("  %s %s\n", code, i < scan.keptStored ? "stored" : "pending");
+  }
+  return true;
+}
+
+// Clears the codes, then reads them back so the screen shows what is really left.
+bool runClear() {
+  Serial.println("Codes: clearing...");
+  setScanState(ScanState::Clearing);
+  bool ok = clearDtcs(Serial1, obd.getIntersymbolWait());
+  Serial.println(ok ? "Codes: clear accepted" : "Codes: clear FAILED");
+  updateShared([&](SharedState &s) {
+    s.codes.clearResult = ok ? ClearResult::Accepted : ClearResult::Failed;
+  });
+  return runScan() || ok;
+}
+
+// One round of code mode: does what the screen asked for, or keeps the link alive.
+PassResult codesPass() {
+  if (clearRequested.exchange(false)) {
+    scanRequested = false;
+    return {1, (uint8_t)(runClear() ? 1 : 0)};
+  }
+  if (scanRequested.exchange(false)) {
+    return {1, (uint8_t)(runScan() ? 1 : 0)};
+  }
+  if (millis() - lastKeepalive >= CODES_KEEPALIVE_MS) {
+    MonitorStatus status = {};
+    return {1, (uint8_t)(refreshMonitorStatus(status) ? 1 : 0)};
+  }
+  vTaskDelay(pdMS_TO_TICKS(20));
+  return {0, 0};
+}
+
+// Starts the given mode from a clean slate: no stale readings, and never a leftover clear.
+void enterMode(AppMode mode) {
+  clearRequested = false;
+  scanRequested = mode == AppMode::Codes;
+  memset(lastValid, 0, sizeof(lastValid));
+  updateShared([](SharedState &s) {
+    s.passesPerSec = 0;
+    memset(s.valid, 0, sizeof(s.valid));
+    s.codes = {};
+  });
+  Serial.printf("Mode: %s\n", mode == AppMode::Codes ? "code scan" : "logging");
+}
+
 void loggerTask(void *) {
   obd.begin(Serial1, PIN_KLINE_RX, PIN_KLINE_TX);
   uint8_t interbyteMs = KLINE_FAST_INTERBYTE_MS;
+  AppMode mode = AppMode::Logging;
 
   for (;;) {
     obd.setIntersymbolWait(interbyteMs);
@@ -608,6 +714,11 @@ void loggerTask(void *) {
       continue;
     }
     Serial.printf("K-line: link ESTABLISHED (inter-byte gap %u ms)\n", interbyteMs);
+    // A clear asked for before the link dropped must not run now, but an unfinished read should.
+    clearRequested = false;
+    if (mode == AppMode::Codes && snapshot().codes.state != ScanState::Done) {
+      scanRequested = true;
+    }
     updateShared([](SharedState &s) { s.link = LinkState::Ok; });
 
     memset(lastValid, 0, sizeof(lastValid));
@@ -623,7 +734,14 @@ void loggerTask(void *) {
         serviceLoggingRequest();
       }
 
-      PassResult r = pollOnce(passIndex++);
+      if (appMode != mode) {
+        mode = appMode;
+        enterMode(mode);
+        passes = 0;
+        rateStart = millis();
+      }
+
+      PassResult r = mode == AppMode::Codes ? codesPass() : pollOnce(passIndex++);
       if (r.good > 0) {
         anyGood = true;
       }
@@ -631,11 +749,14 @@ void loggerTask(void *) {
         if (++badPasses >= MAX_BAD_PASSES) {
           break;
         }
-      } else {
+      } else if (r.good > 0 || mode == AppMode::Logging) {
         badPasses = 0;
       }
       // Lets the idle task run (watchdog) even if a pass made no blocking K-line reads.
       vTaskDelay(1);
+      if (mode == AppMode::Codes) {
+        continue;
+      }
 
       passes++;
       uint32_t now = millis();
@@ -663,6 +784,7 @@ void loggerTask(void *) {
       s.link = LinkState::Failed;
       s.passesPerSec = 0;
       memset(s.valid, 0, sizeof(s.valid));
+      s.codes.statusKnown = false;
     });
   }
 }
@@ -723,6 +845,21 @@ constexpr int16_t GRID_Y = STATUS_H + 4;
 constexpr int16_t BUTTON_Y = 264;
 constexpr int16_t BUTTON_H = 52;
 constexpr size_t CELL_TEXT_MAX = 12;
+constexpr int16_t MENU_BTN_W = 62;
+constexpr int16_t MENU_BTN_X = SCREEN_W - MENU_BTN_W;
+
+// Between the status bar and the bottom buttons.
+constexpr int16_t BODY_Y = STATUS_H;
+constexpr int16_t BODY_H = BUTTON_Y - STATUS_H;
+
+// Mode menu: one large button per mode.
+constexpr int16_t MENU_ITEM_Y = 84;
+constexpr int16_t MENU_ITEM_H = 72;
+constexpr int16_t MENU_ITEM_PITCH = 84;
+
+// Code list: a two-column grid under two header lines.
+constexpr int16_t CODES_GRID_Y = 100;
+constexpr uint8_t CODES_PER_PAGE = 8;
 
 constexpr uint16_t C_BG = 0x0000;
 constexpr uint16_t C_CELL = 0x10A2;
@@ -734,6 +871,12 @@ constexpr uint16_t C_BAD = 0xF800;
 constexpr uint16_t C_BTN_OFF = 0x0320;
 constexpr uint16_t C_BTN_ON = 0xA000;
 constexpr uint16_t C_BTN_DISABLED = 0x2104;
+constexpr uint16_t C_BTN_MENU = 0x2A6B;
+
+// Menu and ConfirmClear are drawn over the current mode, which keeps running behind them.
+enum class Screen : uint8_t { Mode, Menu, ConfirmClear };
+Screen screen = Screen::Mode;
+uint8_t codesPage = 0;
 
 void drawStatus(const SharedState &s) {
   statusSpr.fillSprite(C_BG);
@@ -746,7 +889,7 @@ void drawStatus(const SharedState &s) {
     linkText = "CONNECTED";
     linkColor = C_GOOD;
   } else if (s.link == LinkState::Failed) {
-    linkText = "NO LINK - RETRYING";
+    linkText = "NO LINK";
     linkColor = C_BAD;
   }
   statusSpr.setTextColor(C_DIM);
@@ -766,11 +909,19 @@ void drawStatus(const SharedState &s) {
   statusSpr.setTextColor(sdColor);
   statusSpr.drawString(sdText, 4, 26);
 
-  char rate[16];
-  snprintf(rate, sizeof(rate), "%u Hz", s.passesPerSec);
+  if (appMode == AppMode::Logging) {
+    char rate[16];
+    snprintf(rate, sizeof(rate), "%u Hz", s.passesPerSec);
+    statusSpr.setTextColor(C_TEXT);
+    statusSpr.setTextDatum(lgfx::top_right);
+    statusSpr.drawString(rate, MENU_BTN_X - 6, 26);
+  }
+
+  statusSpr.fillRoundRect(MENU_BTN_X, 2, MENU_BTN_W - 4, STATUS_H - 6, 6, C_BTN_MENU);
   statusSpr.setTextColor(C_TEXT);
-  statusSpr.setTextDatum(lgfx::top_right);
-  statusSpr.drawString(rate, SCREEN_W - 4, 26);
+  statusSpr.setTextDatum(lgfx::middle_center);
+  statusSpr.drawString(screen == Screen::Menu ? "BACK" : "MENU",
+                       MENU_BTN_X + (MENU_BTN_W - 4) / 2, STATUS_H / 2 - 1);
 
   statusSpr.pushSprite(0, 0);
 }
@@ -790,6 +941,184 @@ void drawCell(uint8_t i, const char *text, bool valid) {
   int16_t x = (i % 2) * CELL_W;
   int16_t y = GRID_Y + (i / 2) * (CELL_H + 2);
   cellSpr.pushSprite(x, y);
+}
+
+// Two half-width buttons in the bottom button area.
+void drawButtonPair(const char *left, uint16_t leftColor, const char *right, uint16_t rightColor,
+                    bool enabled) {
+  buttonSpr.fillSprite(C_BG);
+  buttonSpr.setFont(&fonts::Font4);
+  buttonSpr.setTextColor(enabled ? C_TEXT : C_DIM);
+  buttonSpr.setTextDatum(lgfx::middle_center);
+  constexpr int16_t half = SCREEN_W / 2;
+  buttonSpr.fillRoundRect(4, 0, half - 8, BUTTON_H, 8, enabled ? leftColor : C_BTN_DISABLED);
+  buttonSpr.fillRoundRect(half + 4, 0, half - 8, BUTTON_H, 8,
+                          enabled ? rightColor : C_BTN_DISABLED);
+  buttonSpr.drawString(left, half / 2, BUTTON_H / 2);
+  buttonSpr.drawString(right, half + half / 2, BUTTON_H / 2);
+  buttonSpr.pushSprite(0, BUTTON_Y);
+}
+
+void drawMenuItem(uint8_t index, const char *title, const char *detail, bool current) {
+  int16_t y = MENU_ITEM_Y + index * MENU_ITEM_PITCH;
+  lcd.fillRoundRect(4, y, SCREEN_W - 8, MENU_ITEM_H, 8, current ? C_BTN_OFF : C_BTN_MENU);
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(C_TEXT);
+  lcd.setFont(&fonts::Font4);
+  lcd.drawString(title, SCREEN_W / 2, y + 26);
+  lcd.setFont(&fonts::Font2);
+  lcd.drawString(detail, SCREEN_W / 2, y + 54);
+}
+
+void drawMenu(bool logging) {
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(C_DIM);
+  lcd.drawString("SELECT MODE", SCREEN_W / 2, 66);
+  bool codes = appMode == AppMode::Codes;
+  drawMenuItem(0, "LOGGING", codes ? "Live values and SD log" : "Current mode", !codes);
+  drawMenuItem(1, "CODE SCAN",
+               codes ? "Current mode" : (logging ? "Stops the current log" : "Read and clear codes"),
+               codes);
+}
+
+void drawConfirmClear() {
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(C_WARN);
+  lcd.setFont(&fonts::Font4);
+  lcd.drawString("CLEAR CODES?", SCREEN_W / 2, 84);
+  lcd.setTextColor(C_TEXT);
+  lcd.setFont(&fonts::Font2);
+  const char *const lines[] = {
+      "Erases all trouble codes, their",
+      "freeze-frame data and the",
+      "emissions readiness monitors.",
+      "This cannot be undone.",
+      "",
+      "Ignition ON, engine OFF.",
+  };
+  int16_t y = 118;
+  for (const char *line : lines) {
+    lcd.drawString(line, SCREEN_W / 2, y);
+    y += 20;
+  }
+  drawButtonPair("CLEAR", C_BTN_ON, "CANCEL", C_BTN_MENU, true);
+}
+
+bool codesBusy(const SharedState &s) {
+  return s.codes.state == ScanState::Reading || s.codes.state == ScanState::Clearing ||
+         scanRequested || clearRequested;
+}
+
+bool codesButtonsEnabled(const SharedState &s) {
+  return s.link == LinkState::Ok && s.codes.state != ScanState::Waiting && !codesBusy(s);
+}
+
+uint8_t codesPageCount(const SharedState &s) {
+  return s.codes.state == ScanState::Done
+             ? max(1, (s.codes.scan.kept + CODES_PER_PAGE - 1) / CODES_PER_PAGE)
+             : 1;
+}
+
+void drawCodesMessage(const char *title, uint16_t color, const char *detail) {
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(color);
+  lcd.setFont(&fonts::Font4);
+  lcd.drawString(title, SCREEN_W / 2, 150);
+  lcd.setTextColor(C_DIM);
+  lcd.setFont(&fonts::Font2);
+  lcd.drawString(detail, SCREEN_W / 2, 180);
+}
+
+void drawCodesBody(const SharedState &s) {
+  const CodesState &c = s.codes;
+  char text[40];
+  lcd.fillRect(0, BODY_Y, SCREEN_W, BODY_H, C_BG);
+
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextDatum(lgfx::top_left);
+  lcd.setTextColor(C_DIM);
+  lcd.drawString("CHECK ENGINE LIGHT", 4, 56);
+  lcd.setTextDatum(lgfx::top_right);
+  lcd.setTextColor(!c.statusKnown ? C_DIM : (c.status.milOn ? C_BAD : C_GOOD));
+  lcd.drawString(!c.statusKnown ? "--" : (c.status.milOn ? "ON" : "OFF"), SCREEN_W - 4, 56);
+
+  // Shown whatever the read-back finds, so a refused clear is never missed.
+  if (c.clearResult != ClearResult::None && c.state != ScanState::Clearing) {
+    bool ok = c.clearResult == ClearResult::Accepted;
+    lcd.setTextDatum(lgfx::middle_center);
+    lcd.setTextColor(ok ? C_GOOD : C_BAD);
+    lcd.drawString(ok ? "Clear accepted by ECU" : "CLEAR FAILED - try engine off", SCREEN_W / 2, 252);
+  }
+
+  switch (c.state) {
+  case ScanState::Waiting:
+    drawCodesMessage(s.link == LinkState::Ok ? "PLEASE WAIT" : "NO K-LINE", C_DIM,
+                     s.link == LinkState::Ok ? "" : "Codes are read once connected");
+    return;
+  case ScanState::Reading:
+    drawCodesMessage("READING...", C_WARN, "");
+    return;
+  case ScanState::Clearing:
+    drawCodesMessage("CLEARING...", C_WARN, "Keep the ignition on");
+    return;
+  case ScanState::Failed:
+    drawCodesMessage("READ FAILED", C_BAD, "The ECU did not send its codes");
+    return;
+  case ScanState::Done:
+    break;
+  }
+
+  const DtcScan &scan = c.scan;
+  lcd.setTextDatum(lgfx::top_left);
+  lcd.setTextColor(scan.stored ? C_BAD : C_DIM);
+  snprintf(text, sizeof(text), "STORED %u", scan.stored);
+  lcd.drawString(text, 4, 78);
+  lcd.setTextColor(scan.pending ? C_WARN : C_DIM);
+  if (scan.pendingKnown) {
+    snprintf(text, sizeof(text), "PENDING %u", scan.pending);
+  } else {
+    strcpy(text, "PENDING --");
+  }
+  lcd.drawString(text, 84, 78);
+  uint8_t pages = codesPageCount(s);
+  if (pages > 1) {
+    snprintf(text, sizeof(text), "%u/%u >", codesPage + 1, pages);
+    lcd.setTextColor(C_TEXT);
+    lcd.setTextDatum(lgfx::top_right);
+    lcd.drawString(text, SCREEN_W - 4, 78);
+  }
+
+  if (scan.kept == 0) {
+    if (scan.incomplete) {
+      drawCodesMessage("READ AGAIN", C_WARN, "The ECU has codes it did not send");
+    } else {
+      drawCodesMessage("NO CODES", C_GOOD, scan.pendingKnown ? "" : "Pending codes not supported");
+    }
+    return;
+  }
+
+  for (uint8_t row = 0; row < CODES_PER_PAGE; row++) {
+    uint8_t i = codesPage * CODES_PER_PAGE + row;
+    if (i >= scan.kept) {
+      break;
+    }
+    int16_t x = (row % 2) * CELL_W;
+    int16_t y = CODES_GRID_Y + (row / 2) * (CELL_H - 2);
+    formatDtc(scan.codes[i], text);
+    lcd.fillRect(x + 1, y, CELL_W - 2, CELL_H - 4, C_CELL);
+    lcd.setFont(&fonts::Font4);
+    lcd.setTextDatum(lgfx::middle_center);
+    lcd.setTextColor(i < scan.keptStored ? C_BAD : C_WARN);
+    lcd.drawString(text, x + CELL_W / 2, y + (CELL_H - 4) / 2);
+  }
+  if (scan.incomplete) {
+    snprintf(text, sizeof(text), "ECU reports %u stored codes", c.status.stored);
+    lcd.setFont(&fonts::Font2);
+    lcd.setTextDatum(lgfx::middle_center);
+    lcd.setTextColor(C_WARN);
+    lcd.drawString(text, SCREEN_W / 2, 234);
+  }
 }
 
 void drawButton(bool linkOk, bool requested) {
@@ -812,10 +1141,29 @@ char lastCellText[MAX_SHOWN_PARAMS][CELL_TEXT_MAX];
 bool lastCellValid[MAX_SHOWN_PARAMS];
 bool lastRequested = false;
 bool firstDraw = true;
+Screen lastScreen = Screen::Mode;
+AppMode lastMode = AppMode::Logging;
+uint8_t lastCodesPage = 0;
+bool lastCodesEnabled = false;
+
+void renderLogging(const SharedState &s);
+void renderCodes(const SharedState &s);
+
+bool codesChanged(const CodesState &a, const CodesState &b) {
+  return a.state != b.state || a.clearResult != b.clearResult || a.statusKnown != b.statusKnown ||
+         a.status.milOn != b.status.milOn || a.status.stored != b.status.stored;
+}
 
 void renderIfChanged() {
   SharedState s = snapshot();
-  bool requested = loggingRequested;
+  AppMode mode = appMode;
+  if (screen == Screen::ConfirmClear && !codesButtonsEnabled(s)) {
+    screen = Screen::Mode; // the link dropped while asking
+  }
+  if (screen != lastScreen || mode != lastMode) {
+    firstDraw = true;
+    lcd.fillRect(0, BODY_Y, SCREEN_W, lcd.height() - BODY_Y, C_BG);
+  }
 
   bool statusChanged = firstDraw || s.link != lastDrawn.link ||
                        s.sdMounted != lastDrawn.sdMounted ||
@@ -826,6 +1174,44 @@ void renderIfChanged() {
     drawStatus(s);
   }
 
+  if (screen == Screen::Menu) {
+    if (firstDraw || s.logging != lastDrawn.logging) {
+      drawMenu(s.logging);
+    }
+  } else if (screen == Screen::ConfirmClear) {
+    if (firstDraw) {
+      drawConfirmClear();
+    }
+  } else if (mode == AppMode::Codes) {
+    renderCodes(s);
+  } else {
+    renderLogging(s);
+  }
+
+  lastDrawn = s;
+  lastScreen = screen;
+  lastMode = mode;
+  firstDraw = false;
+}
+
+void renderCodes(const SharedState &s) {
+  if (codesPage >= codesPageCount(s)) {
+    codesPage = 0;
+  }
+  if (firstDraw || codesPage != lastCodesPage || s.link != lastDrawn.link ||
+      codesChanged(s.codes, lastDrawn.codes)) {
+    drawCodesBody(s);
+  }
+  bool enabled = codesButtonsEnabled(s);
+  if (firstDraw || enabled != lastCodesEnabled) {
+    drawButtonPair("READ", C_BTN_OFF, "CLEAR", C_BTN_ON, enabled);
+  }
+  lastCodesPage = codesPage;
+  lastCodesEnabled = enabled;
+}
+
+void renderLogging(const SharedState &s) {
+  bool requested = loggingRequested;
   // Redraw a cell only when its on-screen text changes, not on every tenth.
   for (uint8_t i = 0; i < shownCount(); i++) {
     char text[CELL_TEXT_MAX];
@@ -847,24 +1233,71 @@ void renderIfChanged() {
     drawButton(s.link == LinkState::Ok, requested);
   }
 
-  lastDrawn = s;
   lastRequested = requested;
-  firstDraw = false;
 }
 
 bool wasTouched = false;
 uint32_t lastTapMs = 0;
+
+void selectMode(AppMode mode) {
+  screen = Screen::Mode;
+  if (mode == appMode) {
+    return;
+  }
+  loggingRequested = false; // closes the log; recording never resumes by itself
+  codesPage = 0;
+  appMode = mode;
+}
+
+void handleTap(int32_t x, int32_t y) {
+  const SharedState &s = lastDrawn;
+  const bool onButton = y >= BUTTON_Y && y < BUTTON_Y + BUTTON_H;
+  const bool leftHalf = x < SCREEN_W / 2;
+
+  if (y < STATUS_H) {
+    if (x >= MENU_BTN_X) {
+      screen = screen == Screen::Menu ? Screen::Mode : Screen::Menu;
+    }
+    return;
+  }
+
+  if (screen == Screen::Menu) {
+    if (y >= MENU_ITEM_Y && y < MENU_ITEM_Y + MENU_ITEM_H) {
+      selectMode(AppMode::Logging);
+    } else if (y >= MENU_ITEM_Y + MENU_ITEM_PITCH &&
+               y < MENU_ITEM_Y + MENU_ITEM_PITCH + MENU_ITEM_H) {
+      selectMode(AppMode::Codes);
+    }
+  } else if (screen == Screen::ConfirmClear) {
+    if (onButton) {
+      if (leftHalf) {
+        clearRequested = true;
+      }
+      screen = Screen::Mode;
+    }
+  } else if (appMode == AppMode::Codes) {
+    if (onButton && codesButtonsEnabled(s)) {
+      if (leftHalf) {
+        scanRequested = true;
+      } else {
+        screen = Screen::ConfirmClear;
+      }
+    } else if (!onButton && y >= CODES_GRID_Y) {
+      codesPage = (codesPage + 1) % codesPageCount(s);
+    }
+  } else if (onButton && s.link == LinkState::Ok) {
+    bool next = !loggingRequested;
+    loggingRequested = next;
+    Serial.printf("Touch: logging %s\n", next ? "requested" : "stop requested");
+  }
+}
 
 void handleTouch() {
   int32_t x, y;
   bool touched = lcd.getTouch(&x, &y);
   if (touched && !wasTouched && millis() - lastTapMs > 250) {
     lastTapMs = millis();
-    if (y >= BUTTON_Y && y < BUTTON_Y + BUTTON_H && lastDrawn.link == LinkState::Ok) {
-      bool next = !loggingRequested;
-      loggingRequested = next;
-      Serial.printf("Touch: logging %s\n", next ? "requested" : "stop requested");
-    }
+    handleTap(x, y);
   }
   wasTouched = touched;
 }
@@ -885,10 +1318,14 @@ constexpr Rgb LED_RED = {255, 0, 0};      // no K-line
 constexpr Rgb LED_YELLOW = {255, 200, 0}; // no SD card
 constexpr Rgb LED_AMBER = {255, 60, 0};   // armed: K-line up, logging not started
 constexpr Rgb LED_GREEN = {0, 255, 0};    // logging
+constexpr Rgb LED_BLUE = {0, 0, 255};     // code scan mode, K-line up
 
 Rgb indicatorColor(const SharedState &s) {
   if (s.link != LinkState::Ok) {
     return LED_RED;
+  }
+  if (appMode == AppMode::Codes) {
+    return LED_BLUE;
   }
   if (!s.sdMounted || s.sdError) {
     return LED_YELLOW;
