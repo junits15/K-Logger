@@ -51,8 +51,16 @@ the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging and code scanning. The unit always
+Tap **MENU** at the top right to switch between logging and code scanning, or to choose the
+logged parameters. The unit always
 boots into logging mode. Switching to code scanning stops and closes the current log.
+
+### Choosing parameters on the device
+
+Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on (green) or off, then **SAVE**. The
+change applies right away and is saved to `KCONFIG.TXT`. Parameters already in the list keep their
+order, and new ones go at the end; the first 12 are shown on screen. Stop logging first: the
+columns of an open log cannot change. If there is no card, the choice lasts until power-off.
 
 ### Code scan mode
 
@@ -102,19 +110,31 @@ Cool
 
 Available parameters:
 
-- **K-line:** `Load`, `Cool`, `STFT1`, `LTFT1`, `STFT2`, `LTFT2`, `MAP`, `RPM`, `Speed`,
+- **K-line:** `FuelSys`, `Load`, `Cool`, `STFT1`, `LTFT1`, `STFT2`, `LTFT2`, `MAP`, `RPM`, `Speed`,
   `Timing`, `IAT`, `MAF`, `Throttle`
 - **Analog (GPIO35):** `LAMBDA_V` (sensor volts), `LAMBDA`, `AFR`
 
-The logger never overwrites an existing `KCONFIG.TXT`. To get the default list back, delete the
+`FuelSys` is the fuel system status, logged as a code: 1 = open loop (warming up), 2 = closed loop,
+4 = open loop (load or fuel cut), 8 = open loop (fault), 16 = closed loop (O2 sensor fault). Fuel
+trims are only meaningful in closed loop.
+
+The logger only changes an existing `KCONFIG.TXT` when you save parameters on the device, and then
+only the entries under `[LOG]`. To get the default list back, delete the
 file and reboot. With no card, the logger uses the built-in defaults.
+
+### Supported PIDs: `PIDS.TXT`
+
+The first time it connects after a boot, the logger asks the ECU which standard PIDs it supports.
+It prints the list to the serial monitor and saves it to `PIDS.TXT` on the card, replacing the
+previous one. The report also warns about parameters in your log list that the ECU does not
+support. They are still polled, but each failed read slows the pass, so remove them.
 
 ### Firmware settings
 
 Everything else you are likely to change is in the **USER SETTINGS** block at the top of
 [src/main.cpp](src/main.cpp):
 
-- **Polling:** `FAST_PARAM_NAMES` are read every pass (default RPM, Timing, Throttle, MAP).
+- **Polling:** `FAST_PARAM_NAMES` are read every pass (default RPM, Timing, Throttle, MAP, MAF).
   Other K-line parameters are read once every `SLOW_POLL_DIVIDER` passes, spread out so every
   pass takes about the same time. Analog inputs are read every pass.
 - **K-line timing:** the gap between request bytes starts at 0 ms. If the ECU never answers,
@@ -125,7 +145,7 @@ Everything else you are likely to change is in the **USER SETTINGS** block at th
 - **SD:** flush interval (the most data lost on a power cut), file name prefix, and SPI speed.
 
 To add a new Mode 01 PID, add a row to `PID_CATALOG` in [include/pids.h](include/pids.h) and
-its formula to `scalePidTenths()`.
+its formula to `scalePid()`.
 
 ## Log format
 
@@ -138,8 +158,8 @@ millis,RPM,Timing,Throttle,MAP,LAMBDA_V,LAMBDA,AFR,Load,STFT1,LTFT1,Speed,Cool
 48211,812.5,9.0,14.1,34.0,2.465,1.006,14.79,21.6,-1.6,2.3,0.0,88.0
 ```
 
-- K-line values are logged to tenths. Lambda volts and lambda are logged to 3 decimal places,
-  and AFR to 2.
+- K-line values are logged to tenths, except MAF (hundredths) and FuelSys (a whole number).
+  Lambda volts and lambda are logged to 3 decimal places, and AFR to 2.
 - A slow parameter repeats its last reading on passes where it was not read
   (`SLOW_PARAM_REPEAT_LAST`). A failed read leaves its cell empty.
 

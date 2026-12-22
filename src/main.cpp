@@ -14,6 +14,7 @@
 #include "board.h"
 #include "dtc.h"
 #include "pids.h"
+#include "supported_pids.h"
 
 // =============================================================================
 // USER SETTINGS
@@ -34,8 +35,8 @@
 // almost nothing, so they are always read on every pass and need not be listed here.
 //
 // A parameter is only logged if it is also listed in KCONFIG.TXT on the SD card.
-const char *const FAST_PARAM_NAMES[] = {"RPM", "Timing", "Throttle", "MAP"};
-constexpr uint8_t SLOW_POLL_DIVIDER = 3; // 1 = read everything every pass
+const char *const FAST_PARAM_NAMES[] = {"RPM", "Timing", "Throttle", "MAP", "MAF"};
+constexpr uint8_t SLOW_POLL_DIVIDER = 10; // 1 = read everything every pass
 
 // What a SLOW parameter's CSV cell holds on the passes where it was not read:
 //   true  = repeat its latest reading (sample-and-hold; plots as a continuous line)
@@ -44,7 +45,8 @@ constexpr uint8_t SLOW_POLL_DIVIDER = 3; // 1 = read everything every pass
 constexpr bool SLOW_PARAM_REPEAT_LAST = true;
 
 // Written to a new KCONFIG.TXT, and used when there is no SD card.
-// An existing KCONFIG.TXT is never overwritten: edit it, or delete it to get this list.
+// An existing KCONFIG.TXT only changes when parameters are saved from the menu on the device.
+// Edit it there or on a PC, or delete it to get this list.
 const char *const DEFAULT_PARAM_NAMES[] = {
     "RPM", "Timing", "Throttle", "MAP", "LAMBDA_V", "LAMBDA", "AFR", // fast
     "Load", "STFT1", "LTFT1", "Speed", "Cool",                       // slow
@@ -92,7 +94,7 @@ constexpr float STOICH_AFR = 14.70f;
 // ---- Screen -----------------------------------------------------------------
 //
 // Decimal places shown on screen. The SD log always keeps full resolution (K-line values to
-// tenths, volts and lambda to 3 places, AFR to 2).
+// tenths, MAF to hundredths, volts and lambda to 3 places, AFR to 2).
 constexpr uint8_t SCREEN_DECIMALS_KLINE = 0;
 constexpr uint8_t SCREEN_DECIMALS_LAMBDA_V = 2;
 constexpr uint8_t SCREEN_DECIMALS_LAMBDA = 2;
@@ -108,6 +110,8 @@ constexpr uint8_t LED_BRIGHTNESS = 128;    // onboard RGB status LED, 0-255
 constexpr uint32_t SD_FLUSH_INTERVAL_MS = 2000;
 
 constexpr const char *CONFIG_FILENAME = "/KCONFIG.TXT";
+constexpr const char *CONFIG_TEMP_FILENAME = "/KCONFIG.NEW"; // only exists during a save
+constexpr const char *PID_REPORT_FILENAME = "/PIDS.TXT"; // rewritten each boot
 constexpr const char *SD_LOG_PREFIX = "KLOG_"; // files are KLOG_0.CSV, KLOG_1.CSV, ...
 constexpr const char *SD_LOG_SUFFIX = ".CSV";
 constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is unreliable
@@ -134,6 +138,16 @@ uint8_t logPidCount = 0;
 // Pass slot each parameter is read on: EVERY_PASS, or 0..SLOW_POLL_DIVIDER-1.
 constexpr uint8_t EVERY_PASS = 0xFF;
 uint8_t pollSlot[MAX_LOG_PARAMS];
+
+// The parameter list (logPids, logPidCount, pollSlot) is only changed by the UI, and never while
+// logging. The UI holds this lock to change it; the logger task holds it while using it.
+// If both locks are needed, take this one before SdLock.
+SemaphoreHandle_t paramMutex;
+
+struct ParamLock {
+  ParamLock() { xSemaphoreTake(paramMutex, portMAX_DELAY); }
+  ~ParamLock() { xSemaphoreGive(paramMutex); }
+};
 
 uint8_t screenDecimals(const PidCatalogEntry *entry) {
   switch (entry->pid) {
@@ -238,6 +252,8 @@ void writeDefaultConfig() {
     f.printf("# %-10s: 0x%02X : %u\n", PID_CATALOG[i].name, PID_CATALOG[i].pid,
              PID_CATALOG[i].len);
   }
+  f.println("# FuelSys codes: 1 = open loop (warming up), 2 = closed loop, 4 = open loop (load or");
+  f.println("# fuel cut), 8 = open loop (fault), 16 = closed loop (O2 sensor fault)");
   f.println("#");
   f.println("# List one parameter name per line under [LOG], max 20.");
   f.println("# The first 12 are shown on screen; all are logged.");
@@ -317,10 +333,16 @@ void buildPollSchedule() {
       Serial.printf("Settings: unknown fast parameter '%s'\n", FAST_PARAM_NAMES[i]);
     }
   }
+  // With no fast K-line parameter, most passes would read nothing and log repeated rows as
+  // fast as they can, so everything is read on every pass instead.
+  bool anyFastKline = false;
+  for (uint8_t i = 0; i < logPidCount; i++) {
+    anyFastKline |= !isAnalogPid(logPids[i]) && isFastParam(logPids[i]);
+  }
   uint8_t slowIndex = 0;
   Serial.print("Poll: every pass:");
   for (uint8_t i = 0; i < logPidCount; i++) {
-    if (isFastParam(logPids[i])) {
+    if (!anyFastKline || isFastParam(logPids[i])) {
       pollSlot[i] = EVERY_PASS;
       Serial.printf(" %s", logPids[i]->name);
     } else {
@@ -345,6 +367,10 @@ void loadConfig() {
     useBuiltInDefaultParams();
   } else {
     Serial.println("SD card: FOUND");
+    if (!SD.exists(CONFIG_FILENAME) && SD.exists(CONFIG_TEMP_FILENAME)) {
+      Serial.println("Config: finishing an interrupted save");
+      SD.rename(CONFIG_TEMP_FILENAME, CONFIG_FILENAME);
+    }
     if (!SD.exists(CONFIG_FILENAME)) {
       Serial.println("Config: KCONFIG.TXT missing, creating it");
       writeDefaultConfig();
@@ -364,6 +390,66 @@ void loadConfig() {
   portENTER_CRITICAL(&sharedMux);
   shared.sdMounted = mounted;
   portEXIT_CRITICAL(&sharedMux);
+}
+
+// Rewrites the [LOG] entries of KCONFIG.TXT with the current list, keeping its comments and any
+// other sections. The new file is complete before the old one is removed.
+bool saveConfig() {
+  SdLock lock;
+  if (!snapshot().sdMounted) {
+    return false;
+  }
+  if (!SD.exists(CONFIG_FILENAME)) {
+    writeDefaultConfig();
+  }
+  File in = SD.open(CONFIG_FILENAME, FILE_READ);
+  File out = SD.open(CONFIG_TEMP_FILENAME, FILE_WRITE);
+  if (!in || !out) {
+    return false;
+  }
+
+  bool ok = true;
+  auto writeLine = [&](const char *text) {
+    size_t len = strlen(text);
+    ok = ok && out.print(text) == len && out.print("\r\n") == 2;
+  };
+  auto writeParams = [&]() {
+    for (uint8_t i = 0; i < logPidCount; i++) {
+      writeLine(logPids[i]->name);
+    }
+  };
+
+  bool inLogSection = false;
+  bool written = false;
+  while (in.available()) {
+    String line = in.readStringUntil('\n');
+    line.trim();
+    if (line[0] == '[') {
+      inLogSection = line.equalsIgnoreCase("[LOG]");
+      writeLine(line.c_str());
+      if (inLogSection && !written) {
+        writeParams();
+        written = true;
+      }
+    } else if (!inLogSection || line.length() == 0 || line[0] == '#') {
+      writeLine(line.c_str());
+    }
+  }
+  if (!written) {
+    writeLine("[LOG]");
+    writeParams();
+  }
+  in.close();
+  out.flush();
+  ok = ok && out.getWriteError() == 0;
+  out.close();
+
+  if (!ok) {
+    SD.remove(CONFIG_TEMP_FILENAME);
+    return false;
+  }
+  SD.remove(CONFIG_FILENAME);
+  return SD.rename(CONFIG_TEMP_FILENAME, CONFIG_FILENAME);
 }
 
 // ---------------------------------------------------------- lambda input ----
@@ -556,6 +642,7 @@ struct PassResult {
 
 // Reads every parameter due on this pass and logs one row.
 PassResult pollOnce(uint32_t passIndex) {
+  ParamLock params;
   char line[LOG_LINE_MAX];
   size_t n = snprintf(line, sizeof(line), "%lu", (unsigned long)millis());
   PassResult result = {0, 0};
@@ -583,7 +670,7 @@ PassResult pollOnce(uint32_t passIndex) {
       lastValid[i] = obd.getCurrentPID(entry->pid, entry->len);
       if (lastValid[i]) {
         uint16_t raw = (entry->len == 2) ? obd.readUint16() : obd.readUint8();
-        lastValue[i] = scalePidTenths(entry->pid, raw);
+        lastValue[i] = scalePid(entry->pid, raw);
         result.good++;
       }
     }
@@ -698,10 +785,38 @@ void enterMode(AppMode mode) {
   Serial.printf("Mode: %s\n", mode == AppMode::Codes ? "code scan" : "logging");
 }
 
+// Reports which PIDs the ECU supports, on serial and in PIDS.TXT. Returns whether it is done;
+// if not, it is tried again on the next connection. Never stops the logger from running.
+bool reportSupportedPids() {
+  SupportedPids pids = readSupportedPids(Serial1, obd.getIntersymbolWait());
+  if (pids.rangesRead == 0) {
+    Serial.println("PID check: no answer");
+    return false;
+  }
+  ParamLock params;
+  printSupportedPids(Serial, pids, logPids, logPidCount);
+
+  SdLock lock;
+  if (!snapshot().sdMounted) {
+    Serial.println("PID check: no SD card, PIDS.TXT not written");
+    return pids.complete;
+  }
+  File f = SD.open(PID_REPORT_FILENAME, FILE_WRITE);
+  if (!f) {
+    Serial.println("PID check: could not write PIDS.TXT");
+    return pids.complete;
+  }
+  printSupportedPids(f, pids, logPids, logPidCount);
+  f.close();
+  Serial.println("PID check: saved to PIDS.TXT");
+  return pids.complete;
+}
+
 void loggerTask(void *) {
   obd.begin(Serial1, PIN_KLINE_RX, PIN_KLINE_TX);
   uint8_t interbyteMs = KLINE_FAST_INTERBYTE_MS;
   AppMode mode = AppMode::Logging;
+  bool pidsReported = false;
 
   for (;;) {
     obd.setIntersymbolWait(interbyteMs);
@@ -720,6 +835,9 @@ void loggerTask(void *) {
       scanRequested = true;
     }
     updateShared([](SharedState &s) { s.link = LinkState::Ok; });
+    if (!pidsReported) {
+      pidsReported = reportSupportedPids();
+    }
 
     memset(lastValid, 0, sizeof(lastValid));
     uint8_t badPasses = 0;
@@ -852,10 +970,20 @@ constexpr int16_t MENU_BTN_X = SCREEN_W - MENU_BTN_W;
 constexpr int16_t BODY_Y = STATUS_H;
 constexpr int16_t BODY_H = BUTTON_Y - STATUS_H;
 
-// Mode menu: one large button per mode.
-constexpr int16_t MENU_ITEM_Y = 84;
+// Menu: one large button per mode, and one for the parameter picker.
+constexpr int16_t MENU_ITEM_Y = 80;
 constexpr int16_t MENU_ITEM_H = 72;
-constexpr int16_t MENU_ITEM_PITCH = 84;
+constexpr int16_t MENU_ITEM_PITCH = 78;
+
+// Parameter picker: every catalog entry on one page.
+constexpr uint8_t PICK_COLS = 3;
+constexpr uint8_t PICK_ROWS = 6;
+constexpr int16_t PICK_Y = STATUS_H + 2;
+constexpr int16_t PICK_W = SCREEN_W / PICK_COLS;
+constexpr int16_t PICK_H = 35;
+static_assert(PID_CATALOG_SIZE <= PICK_COLS * PICK_ROWS, "parameter picker is full: add a row");
+static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS, "every parameter must be loggable at once");
+static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlaps the buttons");
 
 // Code list: a two-column grid under two header lines.
 constexpr int16_t CODES_GRID_Y = 100;
@@ -873,8 +1001,8 @@ constexpr uint16_t C_BTN_ON = 0xA000;
 constexpr uint16_t C_BTN_DISABLED = 0x2104;
 constexpr uint16_t C_BTN_MENU = 0x2A6B;
 
-// Menu and ConfirmClear are drawn over the current mode, which keeps running behind them.
-enum class Screen : uint8_t { Mode, Menu, ConfirmClear };
+// Every screen but Mode is drawn over the current mode, which keeps running behind it.
+enum class Screen : uint8_t { Mode, Menu, ConfirmClear, Params, ParamsNotSaved };
 Screen screen = Screen::Mode;
 uint8_t codesPage = 0;
 
@@ -920,7 +1048,7 @@ void drawStatus(const SharedState &s) {
   statusSpr.fillRoundRect(MENU_BTN_X, 2, MENU_BTN_W - 4, STATUS_H - 6, 6, C_BTN_MENU);
   statusSpr.setTextColor(C_TEXT);
   statusSpr.setTextDatum(lgfx::middle_center);
-  statusSpr.drawString(screen == Screen::Menu ? "BACK" : "MENU",
+  statusSpr.drawString(screen == Screen::Menu || screen == Screen::Params ? "BACK" : "MENU",
                        MENU_BTN_X + (MENU_BTN_W - 4) / 2, STATUS_H / 2 - 1);
 
   statusSpr.pushSprite(0, 0);
@@ -959,9 +1087,9 @@ void drawButtonPair(const char *left, uint16_t leftColor, const char *right, uin
   buttonSpr.pushSprite(0, BUTTON_Y);
 }
 
-void drawMenuItem(uint8_t index, const char *title, const char *detail, bool current) {
+void drawMenuItem(uint8_t index, const char *title, const char *detail, uint16_t color) {
   int16_t y = MENU_ITEM_Y + index * MENU_ITEM_PITCH;
-  lcd.fillRoundRect(4, y, SCREEN_W - 8, MENU_ITEM_H, 8, current ? C_BTN_OFF : C_BTN_MENU);
+  lcd.fillRoundRect(4, y, SCREEN_W - 8, MENU_ITEM_H, 8, color);
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_TEXT);
   lcd.setFont(&fonts::Font4);
@@ -970,16 +1098,91 @@ void drawMenuItem(uint8_t index, const char *title, const char *detail, bool cur
   lcd.drawString(detail, SCREEN_W / 2, y + 54);
 }
 
+// The columns of an open log are fixed, so parameters cannot change while logging.
+bool paramsLocked(const SharedState &s) { return s.logging || loggingRequested; }
+
 void drawMenu(bool logging) {
   lcd.setFont(&fonts::Font2);
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_DIM);
-  lcd.drawString("SELECT MODE", SCREEN_W / 2, 66);
+  lcd.drawString("MENU", SCREEN_W / 2, 64);
   bool codes = appMode == AppMode::Codes;
-  drawMenuItem(0, "LOGGING", codes ? "Live values and SD log" : "Current mode", !codes);
+  drawMenuItem(0, "LOGGING", codes ? "Live values and SD log" : "Current mode",
+               codes ? C_BTN_MENU : C_BTN_OFF);
   drawMenuItem(1, "CODE SCAN",
                codes ? "Current mode" : (logging ? "Stops the current log" : "Read and clear codes"),
-               codes);
+               codes ? C_BTN_OFF : C_BTN_MENU);
+  drawMenuItem(2, "PARAMETERS", logging ? "Stop logging first" : "Choose what is logged",
+               logging ? C_BTN_DISABLED : C_BTN_MENU);
+}
+
+// ------------------------------------------------------ parameter picker ----
+
+bool picked[PID_CATALOG_SIZE]; // selection being edited, by catalog index
+uint32_t pickRevision = 0;     // bumped on every change so the screen is redrawn
+
+uint8_t pickedCount() {
+  uint8_t n = 0;
+  for (bool p : picked) {
+    n += p;
+  }
+  return n;
+}
+
+void openParamPicker() {
+  memset(picked, 0, sizeof(picked));
+  for (uint8_t i = 0; i < logPidCount; i++) {
+    picked[logPids[i] - PID_CATALOG] = true;
+  }
+  screen = Screen::Params;
+}
+
+void drawParamPicker() {
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextDatum(lgfx::middle_center);
+  for (uint8_t i = 0; i < PID_CATALOG_SIZE; i++) {
+    int16_t x = (i % PICK_COLS) * PICK_W;
+    int16_t y = PICK_Y + (i / PICK_COLS) * PICK_H;
+    lcd.fillRoundRect(x + 2, y + 1, PICK_W - 4, PICK_H - 3, 5, picked[i] ? C_BTN_OFF : C_CELL);
+    lcd.setTextColor(picked[i] ? C_TEXT : C_DIM);
+    lcd.drawString(PID_CATALOG[i].name, x + PICK_W / 2, y + PICK_H / 2);
+  }
+  drawButtonPair("SAVE", pickedCount() ? C_BTN_OFF : C_BTN_DISABLED, "CANCEL", C_BTN_MENU, true);
+}
+
+// Makes the picked parameters the log list. Those already in it keep their order (the first 12
+// are shown on screen); new ones go at the end.
+void applyPickedParams() {
+  ParamLock lock;
+  const PidCatalogEntry *next[MAX_LOG_PARAMS];
+  uint8_t count = 0;
+  auto take = [&](const PidCatalogEntry *entry) {
+    bool &p = picked[entry - PID_CATALOG];
+    if (p) {
+      next[count++] = entry;
+      p = false; // added once, even if KCONFIG.TXT listed it twice
+    }
+  };
+  for (uint8_t i = 0; i < logPidCount; i++) {
+    take(logPids[i]);
+  }
+  for (const PidCatalogEntry &entry : PID_CATALOG) {
+    take(&entry);
+  }
+
+  memcpy(logPids, next, count * sizeof(next[0]));
+  logPidCount = count;
+  buildPollSchedule();
+  memset(lastValid, 0, sizeof(lastValid)); // readings belong to the old positions
+  updateShared([](SharedState &s) { memset(s.valid, 0, sizeof(s.valid)); });
+}
+
+void saveParamPicker() {
+  applyPickedParams();
+  bool saved = saveConfig();
+  Serial.println(saved ? "Config: parameters saved to KCONFIG.TXT"
+                       : "Config: parameters changed, but NOT saved to the card");
+  screen = saved ? Screen::Mode : Screen::ParamsNotSaved;
 }
 
 void drawConfirmClear() {
@@ -1134,6 +1337,12 @@ void drawButton(bool linkOk, bool requested) {
   buttonSpr.pushSprite(0, BUTTON_Y);
 }
 
+void drawParamsNotSaved() {
+  drawCodesMessage("NOT SAVED", C_WARN, "No card, or it could not be written.");
+  lcd.drawString("In use until power-off.", SCREEN_W / 2, 200);
+  drawButtonPair("RETRY", C_BTN_OFF, "OK", C_BTN_MENU, true);
+}
+
 uint8_t shownCount() { return min<uint8_t>(logPidCount, MAX_SHOWN_PARAMS); }
 
 SharedState lastDrawn;
@@ -1145,6 +1354,8 @@ Screen lastScreen = Screen::Mode;
 AppMode lastMode = AppMode::Logging;
 uint8_t lastCodesPage = 0;
 bool lastCodesEnabled = false;
+bool lastParamsLocked = false;
+uint32_t lastPickRevision = 0;
 
 void renderLogging(const SharedState &s);
 void renderCodes(const SharedState &s);
@@ -1175,8 +1386,19 @@ void renderIfChanged() {
   }
 
   if (screen == Screen::Menu) {
-    if (firstDraw || s.logging != lastDrawn.logging) {
-      drawMenu(s.logging);
+    bool locked = paramsLocked(s);
+    if (firstDraw || locked != lastParamsLocked) {
+      drawMenu(locked);
+    }
+    lastParamsLocked = locked;
+  } else if (screen == Screen::Params) {
+    if (firstDraw || pickRevision != lastPickRevision) {
+      drawParamPicker();
+    }
+    lastPickRevision = pickRevision;
+  } else if (screen == Screen::ParamsNotSaved) {
+    if (firstDraw) {
+      drawParamsNotSaved();
     }
   } else if (screen == Screen::ConfirmClear) {
     if (firstDraw) {
@@ -1267,6 +1489,27 @@ void handleTap(int32_t x, int32_t y) {
     } else if (y >= MENU_ITEM_Y + MENU_ITEM_PITCH &&
                y < MENU_ITEM_Y + MENU_ITEM_PITCH + MENU_ITEM_H) {
       selectMode(AppMode::Codes);
+    } else if (y >= MENU_ITEM_Y + 2 * MENU_ITEM_PITCH &&
+               y < MENU_ITEM_Y + 2 * MENU_ITEM_PITCH + MENU_ITEM_H && !paramsLocked(snapshot())) {
+      openParamPicker();
+    }
+  } else if (screen == Screen::Params) {
+    if (onButton) {
+      if (!leftHalf) {
+        screen = Screen::Mode;
+      } else if (pickedCount() > 0) {
+        saveParamPicker();
+      }
+    } else if (y >= PICK_Y && y < PICK_Y + PICK_ROWS * PICK_H) {
+      uint8_t i = (y - PICK_Y) / PICK_H * PICK_COLS + min<int32_t>(x / PICK_W, PICK_COLS - 1);
+      if (i < PID_CATALOG_SIZE) {
+        picked[i] = !picked[i];
+        pickRevision++;
+      }
+    }
+  } else if (screen == Screen::ParamsNotSaved) {
+    if (onButton && (!leftHalf || saveConfig())) {
+      screen = Screen::Mode;
     }
   } else if (screen == Screen::ConfirmClear) {
     if (onButton) {
@@ -1365,6 +1608,7 @@ void setup() {
   Serial.println("=== K-Line Logger (ESP32) boot ===");
 
   sdMutex = xSemaphoreCreateMutex();
+  paramMutex = xSemaphoreCreateMutex();
   initIndicators();
 
   lcd.init();

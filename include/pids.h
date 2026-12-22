@@ -7,7 +7,7 @@
 // Settings you are likely to change (fast list, lambda curve, screen decimals...) are at the
 // top of src/main.cpp, not here. Only edit this file to add a new OBD-II parameter:
 //   1. add a row to PID_CATALOG (name, mode 0x01 PID, payload bytes), and
-//   2. add its formula to scalePidTenths().
+//   2. add its formula to scalePid().
 
 struct PidCatalogEntry {
   const char *name;
@@ -21,6 +21,7 @@ constexpr uint8_t PID_ANALOG_LAMBDA_RATIO = 0xFD; // lambda
 constexpr uint8_t PID_ANALOG_AFR = 0xFC;          // air-fuel ratio
 
 constexpr PidCatalogEntry PID_CATALOG[] = {
+    {"FuelSys", 0x03, 2},
     {"Load", 0x04, 1},  {"Cool", 0x05, 1},  {"STFT1", 0x06, 1},
     {"LTFT1", 0x07, 1}, {"STFT2", 0x08, 1}, {"LTFT2", 0x09, 1},
     {"MAP", 0x0B, 1},   {"RPM", 0x0C, 2},   {"Speed", 0x0D, 1},
@@ -46,16 +47,19 @@ inline bool isAnalogPid(const PidCatalogEntry *entry) { return entry->len == 0; 
 
 // ------------------------------------------------------------ fixed point ----
 // Every value is held as an integer scaled by 10^decimals, so 1234 with 1 decimal is 123.4.
-// K-line values carry tenths; the lambda inputs carry more (see valueDecimals()).
+// K-line values carry tenths, with exceptions listed in valueDecimals().
 
 constexpr uint8_t KLINE_VALUE_DECIMALS = 1;
 
 inline uint8_t valueDecimals(const PidCatalogEntry *entry) {
   switch (entry->pid) {
+  case 0x03: // fuel system status is a code, not a measurement
+    return 0;
   case PID_ANALOG_LAMBDA: // millivolts
   case PID_ANALOG_LAMBDA_RATIO:
     return 3;
   case PID_ANALOG_AFR:
+  case 0x10: // MAF: the PID itself resolves 0.01 g/s
     return 2;
   default:
     return KLINE_VALUE_DECIMALS;
@@ -93,11 +97,16 @@ inline int formatFixed(int32_t value, uint8_t decimals, uint8_t outDecimals, cha
 }
 
 // ---------------------------------------------------------------- scaling ----
-// Standard mode-0x01 formulas (SAE J1979 / ISO 9141-2), returned in tenths of the unit.
+// Standard mode-0x01 formulas (SAE J1979 / ISO 9141-2), returned as fixed point with
+// valueDecimals() places: usually tenths of the unit.
 // raw is the payload as one integer (A for 1-byte, A*256+B for 2-byte PIDs).
-inline int32_t scalePidTenths(uint8_t pid, uint16_t raw) {
+inline int32_t scalePid(uint8_t pid, uint16_t raw) {
   const int32_t r = raw;
   switch (pid) {
+  case 0x03: // Fuel system status, bank 1       A (B is bank 2)
+             // 1 open loop, not warm yet; 2 closed loop; 4 open loop, load or fuel cut;
+             // 8 open loop, fault; 16 closed loop, O2 sensor fault
+    return r >> 8;
   case 0x04: // Calculated engine load, %       A*100/255
   case 0x11: // Throttle position, %            A*100/255
     return divRound(r * 1000, 255);
@@ -117,7 +126,7 @@ inline int32_t scalePidTenths(uint8_t pid, uint16_t raw) {
   case 0x0E: // Timing advance, deg before TDC  A/2-64
     return r * 5 - 640;
   case 0x10: // MAF air flow rate, g/s          (A*256+B)/100
-    return divRound(r, 10);
+    return r; // already in hundredths
   default: // Unrecognized PID: raw payload unscaled.
     return r * 10;
   }
