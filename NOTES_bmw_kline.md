@@ -73,7 +73,7 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | 0x16 | 0-1 | Air mass (MAF_KGH) | 0.25 | 0 | kg/h | ISTA |
 | 0x19 | 4-5 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms | ISTA |
 | 0x14 | 0-1 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V | ISTA |
-| 0x14 | 2-3 | Knock ignition correction (IGA_CYL_KNK0) | 0.001459144 | 0 | deg | order |
+| 0x14 | 2-3 | Knock ignition correction (IGA_CYL_KNK0, signed) | 0.001459144 | 0 | deg | ISTA |
 | 0x14 | 4, 5 | Knock window start, length | 1 | 0 | deg | ISTA |
 | 0x14 | 6-7 | Knock window energy (KNK_EGY_0) | 1 | 0 | - | ISTA |
 | 0x14 | 8 | Knock noise level (KNKS_0) | 1 | 0 | - | ISTA |
@@ -88,16 +88,17 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | 0x13 | 4-5 | Pressure before the throttle (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
 | 0x17 | 0-1 | Short term fuel trim (signed) | 0.001525902 | 0 | % | ISTA |
 
-- **ISTA** = matches the value ISTA showed. All readings are at idle. The four ignition angles were
-  always equal there, so the cylinder order is from the file.
+- **ISTA** = matches the value ISTA showed. Block 0x14 was checked with the engine revved (about 600
+  replies). The others have only been checked near idle.
 - **order** = ISTA did not show it. Placed by the order in the EDIABAS file, which fits the payload
   length exactly.
-- The knock ignition correction was always 0. Every other byte of the block is accounted for, so its
-  position is sound, but its sign and scale are untested.
+- A negative knock correction means less advance. It reached -7.47 deg during throttle blips.
+- The ignition set point reads 72 deg (raw 255) for most of the time off idle. Do not treat that as a
+  real angle.
 - There is no air mass meter, so air mass is the ECU's own calculation.
 
 ### Next steps
-1. Capture revs and load, to check the knock ignition correction and the cylinder order.
+1. Check blocks 0x13, 0x16, 0x18 and 0x19 with the engine revved.
 2. Run the BMW test on the logger, for the read speed.
 3. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
