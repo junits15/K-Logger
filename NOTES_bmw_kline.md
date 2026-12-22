@@ -81,7 +81,7 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | 0x14 | 13 | Ignition angle set point (IGA_SP) | 0.375 | -23.625 | deg | order |
 | 0x18 | 0 | Battery voltage | 0.11294118 | 0 | V | order |
 | 0x18 | 1 | Vehicle speed | 1 | 0 | km/h | order |
-| 0x18 | 2-3 | Engine speed | 1 | 0 | rpm | order |
+| 0x18 | 2-3 | Engine speed | 1 | 0 | rpm | ISTA |
 | 0x18 | 9 | Calculated load | 0.39215686 | 0 | % | ISTA |
 | 0x13 | 0, 1 | Coolant, intake air temperature | 0.75 | -48 | deg C | ISTA |
 | 0x13 | 2-3 | Manifold pressure (MAP) | 0.036621653 | 0 | hPa | ISTA |
@@ -91,13 +91,13 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 - **ISTA** = matches the value ISTA showed. In idle data the four ignition angles were always equal,
   so the cylinder order is from the file.
 - **order** = ISTA did not show it. Placed by the order in the EDIABAS file, which fits the payload
-  length exactly. The ignition set point agrees with the ignition angle in all 13 samples, and engine
-  speed reads about 760 rpm at idle. The knock bytes are the least certain: the correction was always
+  length exactly. The ignition set point agrees with the ignition angle in all 30 samples. The knock
+  bytes are the least certain: the correction was always
   0 at idle, so its position and sign are unproven.
 - There is no air mass meter, so air mass is the ECU's own calculation.
 
 ### Next steps
-1. Capture revs and load, to settle knock and check engine speed.
+1. Capture revs and load, to settle knock.
 2. Run the BMW test on the logger, for the read speed.
 3. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
