@@ -2,12 +2,13 @@
 
 A standalone OBD-II data logger for cars that use the ISO 9141-2 K-line. It runs on a
 JC2432W328C board ("Cheap Yellow Display": ESP32, 2.8" ST7789 touchscreen, microSD) and does
-four things:
+five things:
 
 - polls engine parameters over the K-line
 - reads an external wideband lambda sensor through the ADC
 - shows live values on screen and logs them to CSV on the SD card
 - reads and clears diagnostic trouble codes
+- sends its log files to a phone over Wi-Fi
 
 ## Hardware
 
@@ -51,8 +52,8 @@ the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging and code scanning, or to choose the
-logged parameters. The unit always
+Tap **MENU** at the top right to switch between logging and code scanning, to choose the logged
+parameters, or to send logs to a phone. The unit always
 boots into logging mode. Switching to code scanning stops and closes the current log.
 
 ### Choosing parameters on the device
@@ -74,6 +75,25 @@ back afterwards, so what you see is what the ECU still holds.
 
 "READ FAILED" means the ECU did not answer. It is never shown as "NO CODES".
 
+### Sending logs to a phone
+
+The logger makes its own Wi-Fi network, so this works anywhere, without an app or internet. It
+does not need the car either, only power for the board.
+
+1. Stop logging, then tap **MENU** and **SEND LOGS**.
+2. Scan the code on the screen with the phone's camera to join the logger's Wi-Fi. The name and
+   password are also shown, to type in by hand.
+3. The screen then shows a second code. Scan it to open the page, or type the address shown.
+4. Tap a file to download it. The newest log is at the top.
+5. Tap **DONE**. This turns Wi-Fi off and reconnects to the car.
+
+The phone may say that this network has no internet. Stay connected until the files are saved.
+"NOT SENT" on the logger means that a download was cut short: delete that file and download it again.
+
+The page lists the `.CSV` and `.TXT` files in the top folder of the card. It can only read them.
+Each unit makes up its own password once and keeps it, so a phone only has to join the first time.
+The K-line is paused in this mode, and Wi-Fi is off in all others.
+
 ### Status LED
 
 | Colour | Meaning |
@@ -83,6 +103,7 @@ back afterwards, so what you see is what the ECU still holds.
 | Amber | Ready: K-line and SD card are up, logging not started |
 | Green | Logging |
 | Blue | Code scan mode, K-line is up |
+| Cyan | Send-logs mode |
 
 ## Configuration
 
@@ -142,6 +163,7 @@ Everything else you are likely to change is in the **USER SETTINGS** block at th
 - **Lambda:** the divider ratio, the voltage-to-lambda calibration table for your wideband
   controller, and the stoichiometric AFR (14.70 for gasoline).
 - **Screen:** decimal places shown, backlight and LED brightness.
+- **Wi-Fi:** the name of the logger's network.
 - **SD:** flush interval (the most data lost on a power cut), file name prefix, and SPI speed.
 
 To add a new Mode 01 PID, add a row to `PID_CATALOG` in [include/pids.h](include/pids.h) and
@@ -166,7 +188,7 @@ millis,RPM,Timing,Throttle,MAP,LAMBDA_V,LAMBDA,AFR,Load,STFT1,LTFT1,Speed,Cool
 ## How it works
 
 - **Core 0** runs the logger task (K-line polling and SD writes) and an SD monitor task that
-  detects card removal and insertion.
+  detects card removal and insertion. A third task turns Wi-Fi and the web server on and off.
 - **Core 1** runs the Arduino loop: display, touch and the status LED.
 - The two sides share only a small snapshot behind a spinlock, plus the mode and the
   requests made with the touch buttons.
