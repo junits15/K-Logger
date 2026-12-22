@@ -49,3 +49,42 @@ Read from the ECU by the logger (`PIDS.TXT`). Mask 0x00 = `BE3EB811`, mask 0x20 
 
 ### Next step for airflow (not started)
 Read BMW's own diagnostic data over K-line (sections 2 and 3), which may include air mass or injection time. This is unconfirmed. Measuring injector pulse width directly is the alternative.
+
+## 5. BMW protocol findings (2026-12-22, from the web, not yet tested on the car)
+
+Supersedes the guesses in section 2. INPA is not needed for the data list or the scaling.
+
+### Connection
+- The engine ECU is probably a Siemens EMS2000. Two sources put it on OBD pin 7, the pin already used,
+  with the cluster and body modules on pin 8: [EMS2K-R50](https://github.com/jonathan-gtd/EMS2K-R50)
+  (written for the R50) and [r53obd](https://r53obd.com/).
+- The EMS2K-R50 project uses 9600 baud, even parity, and calls the protocol DS2.
+- The [EDIABAS file for EMS2K](https://emdzej.github.io/ediabasx-docs-sgbd/sgbd/EMS2K) describes
+  numbered data blocks (LIDs) and diagnostic sessions, which are KWP2000 ideas, and its first data
+  byte is byte 6. That fits KWP2000* framing (`B8 12 F1 <len> ...`) with service 0x21. This is an
+  inference, so the BMW test mode tries both formats.
+
+### Data blocks of interest
+Scaling is from the same file: value = raw x factor + offset. The byte positions of these values are
+not given there. They have to be worked out from real replies.
+
+| Block | Value | Factor | Offset | Unit |
+| --- | --- | --- | --- | --- |
+| 0x14 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V |
+| 0x14 | Knock ignition correction (IGA_CYL_KNK0) | 0.001459144 | 0 | deg crank |
+| 0x14 | Knock window energy, noise level (KNK_EGY_0, KNKS_0) | 1 | 0 | - |
+| 0x14 | Ignition angle per cylinder (IGA_IGC_0 to 3) | -0.375 | 72 | deg crank |
+| 0x16 | Mass airflow (MAF_KGH) | 0.25 | 0 | kg/h |
+| 0x19 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms |
+| 0x19 | Pre-injection time (TIPR) | 0.016 | 0 | ms |
+| 0x18 | Engine speed (N) | 1 | 0 | rpm |
+| 0x13 | Manifold pressure (MAP, MAP_UP) | 0.036621653 | 0 | hPa |
+| 0x13 | Coolant and intake temperature (TCO, TIA) | 0.75 | -48 | deg C |
+
+- The engine has no air mass meter, so MAF_KGH is the ECU's own calculation.
+- RPM, MAP and temperatures are also standard PIDs, so they can be used to check the decoding.
+
+### Next steps
+1. Run the BMW test with the ignition on, then at idle, and work out the byte positions.
+2. Log the blocks. The same file lists a 62.5k baud session, but only for programming. Do not use it
+   for logging until it is understood.

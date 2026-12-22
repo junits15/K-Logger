@@ -9,8 +9,10 @@
 #include <OBD9141.h>
 #include <SD.h>
 #include <SPI.h>
+#include <StreamString.h>
 #include <atomic>
 
+#include "bmw_diag.h"
 #include "board.h"
 #include "dtc.h"
 #include "pids.h"
@@ -112,6 +114,8 @@ constexpr uint32_t SD_FLUSH_INTERVAL_MS = 2000;
 constexpr const char *CONFIG_FILENAME = "/KCONFIG.TXT";
 constexpr const char *CONFIG_TEMP_FILENAME = "/KCONFIG.NEW"; // only exists during a save
 constexpr const char *PID_REPORT_FILENAME = "/PIDS.TXT"; // rewritten each boot
+constexpr const char *BMW_REPORT_PREFIX = "BMW_"; // files are BMW_0.TXT, BMW_1.TXT, ...
+constexpr const char *BMW_REPORT_SUFFIX = ".TXT";
 constexpr const char *SD_LOG_PREFIX = "KLOG_"; // files are KLOG_0.CSV, KLOG_1.CSV, ...
 constexpr const char *SD_LOG_SUFFIX = ".CSV";
 constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is unreliable
@@ -167,7 +171,7 @@ uint8_t screenDecimals(const PidCatalogEntry *entry) {
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
 // The unit always boots into Logging.
-enum class AppMode : uint8_t { Logging, Codes };
+enum class AppMode : uint8_t { Logging, Codes, BmwTest };
 
 enum class ScanState : uint8_t { Waiting, Reading, Clearing, Done, Failed };
 enum class ClearResult : uint8_t { None, Accepted, Failed };
@@ -180,6 +184,20 @@ struct CodesState {
   DtcScan scan; // meaningful when state is Done
 };
 
+enum class BmwState : uint8_t { Waiting, Running, Done };
+
+struct BmwTestState {
+  BmwState state;
+  uint8_t step; // requests finished, out of steps
+  uint8_t steps;
+  bool kwp;       // the ECU answered in this format
+  bool ds2;
+  uint8_t blocks; // data blocks the ECU sent
+  bool badEcho;   // a request was not heard back on the wire
+  bool saved;
+  char fileName[20];
+};
+
 struct SharedState {
   int32_t values[MAX_LOG_PARAMS]; // fixed point, see valueDecimals()
   bool valid[MAX_LOG_PARAMS];
@@ -190,6 +208,7 @@ struct SharedState {
   uint16_t passesPerSec;
   char logName[20];
   CodesState codes;
+  BmwTestState bmw;
 };
 
 // Only the logger task and the SD monitor task touch the card; this serializes them.
@@ -206,6 +225,7 @@ std::atomic<bool> loggingRequested{false};
 std::atomic<AppMode> appMode{AppMode::Logging};
 std::atomic<bool> scanRequested{false};
 std::atomic<bool> clearRequested{false};
+std::atomic<bool> bmwTestRequested{false};
 
 SharedState snapshot() {
   SharedState copy;
@@ -502,7 +522,8 @@ uint32_t lastSdFlush = 0;
 int32_t lastValue[MAX_LOG_PARAMS];
 bool lastValid[MAX_LOG_PARAMS];
 
-uint16_t findNextLogNumber() {
+// First unused number for files named <prefix><number><suffix>.
+uint16_t findNextFileNumber(const char *prefix, const char *suffix) {
   int32_t highest = -1;
   File root = SD.open("/");
   for (File entry = root.openNextFile(); entry; entry = root.openNextFile()) {
@@ -510,9 +531,8 @@ uint16_t findNextLogNumber() {
     entry.close();
     name = name.substring(name.lastIndexOf('/') + 1);
     name.toUpperCase();
-    if (name.startsWith(SD_LOG_PREFIX) && name.endsWith(SD_LOG_SUFFIX)) {
-      String numPart = name.substring(strlen(SD_LOG_PREFIX),
-                                       name.length() - strlen(SD_LOG_SUFFIX));
+    if (name.startsWith(prefix) && name.endsWith(suffix)) {
+      String numPart = name.substring(strlen(prefix), name.length() - strlen(suffix));
       int32_t n = numPart.toInt();
       if (n > highest) {
         highest = n;
@@ -574,7 +594,8 @@ void startLogging() {
   }
 
   char path[24];
-  snprintf(path, sizeof(path), "/%s%u%s", SD_LOG_PREFIX, findNextLogNumber(), SD_LOG_SUFFIX);
+  snprintf(path, sizeof(path), "/%s%u%s", SD_LOG_PREFIX,
+           findNextFileNumber(SD_LOG_PREFIX, SD_LOG_SUFFIX), SD_LOG_SUFFIX);
   logFile = SD.open(path, FILE_WRITE);
   if (!logFile) {
     Serial.println("SD file open: FAILED");
@@ -776,13 +797,17 @@ PassResult codesPass() {
 void enterMode(AppMode mode) {
   clearRequested = false;
   scanRequested = mode == AppMode::Codes;
+  bmwTestRequested = mode == AppMode::BmwTest;
   memset(lastValid, 0, sizeof(lastValid));
   updateShared([](SharedState &s) {
     s.passesPerSec = 0;
     memset(s.valid, 0, sizeof(s.valid));
     s.codes = {};
+    s.bmw = {};
   });
-  Serial.printf("Mode: %s\n", mode == AppMode::Codes ? "code scan" : "logging");
+  const char *name = mode == AppMode::Codes ? "code scan"
+                                            : (mode == AppMode::BmwTest ? "BMW test" : "logging");
+  Serial.printf("Mode: %s\n", name);
 }
 
 // Reports which PIDs the ECU supports, on serial and in PIDS.TXT. Returns whether it is done;
@@ -812,6 +837,128 @@ bool reportSupportedPids() {
   return pids.complete;
 }
 
+// ------------------------------------------------------------ BMW test ----
+
+// The ECU ends an OBD session after 5 s of silence. Until then it may ignore 9600 baud.
+constexpr uint32_t BMW_QUIET_MS = 5500;
+
+// Waits while the K-line stays quiet. Returns false if the user left the mode meanwhile.
+bool bmwQuietWait() {
+  for (uint32_t start = millis(); millis() - start < BMW_QUIET_MS;) {
+    if (appMode != AppMode::BmwTest) {
+      return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  return true;
+}
+
+// Saves the report as the next free BMW_<n>.TXT. Returns whether it is safely on the card.
+bool saveBmwReport(const String &report) {
+  SdLock lock;
+  if (!snapshot().sdMounted) {
+    Serial.println("BMW test: no SD card, report not saved");
+    return false;
+  }
+  char path[24];
+  snprintf(path, sizeof(path), "/%s%u%s", BMW_REPORT_PREFIX,
+           findNextFileNumber(BMW_REPORT_PREFIX, BMW_REPORT_SUFFIX), BMW_REPORT_SUFFIX);
+  File f = SD.open(path, FILE_WRITE);
+  bool ok = f && f.print(report) == report.length();
+  if (f) {
+    f.flush();
+    ok = ok && f.getWriteError() == 0;
+    f.close();
+  }
+  Serial.printf("BMW test: %s %s\n", ok ? "saved" : "could not write", path);
+  if (ok) {
+    updateShared([&](SharedState &s) {
+      strlcpy(s.bmw.fileName, path + 1, sizeof(s.bmw.fileName));
+    });
+  }
+  return ok;
+}
+
+// Asks the ECU to identify itself in both message formats, then reads every known data block in
+// the format that has them, and saves the raw messages. Stops early if the user leaves the mode.
+void runBmwTest() {
+  static BmwExchange x; // too big for the task stack
+  StreamString report;
+  BmwTestState t = {};
+  t.state = BmwState::Running;
+  t.steps = 2 + BMW_BLOCK_COUNT;
+  auto publish = [&] { updateShared([&](SharedState &s) { s.bmw = t; }); };
+  auto request = [&](const char *name, BmwFormat format, const uint8_t *payload, uint8_t len) {
+    bmwExchange(Serial1, format, payload, len, x);
+    t.badEcho |= x.result == BmwResult::BadEcho;
+    bmwPrintExchange(report, name, x);
+    bmwPrintExchange(Serial, name, x);
+    // A refusal still proves the ECU understands the format.
+    return x.result == BmwResult::Ok || x.result == BmwResult::Refused;
+  };
+
+  publish();
+  updateShared([](SharedState &s) { s.link = LinkState::Connecting; });
+  report.printf("BMW diagnostic test, %lu baud, even parity\n", (unsigned long)BMW_BAUD);
+  report.println("> request, < reply (raw hex), ms = first request byte to last reply byte\n");
+  if (!bmwQuietWait()) {
+    return;
+  }
+
+  const uint8_t kwpIdent[] = {KWP_READ_IDENT, 0x80};
+  for (uint8_t i = 0; i < BMW_IDENT_ATTEMPTS && !t.kwp && appMode == AppMode::BmwTest; i++) {
+    t.kwp = request("KWP2000* ident", BmwFormat::Kwp, kwpIdent, sizeof(kwpIdent));
+  }
+  t.step++;
+  publish();
+  const uint8_t ds2Ident[] = {0x00};
+  for (uint8_t i = 0; i < BMW_IDENT_ATTEMPTS && !t.ds2 && appMode == AppMode::BmwTest; i++) {
+    t.ds2 = request("DS2 ident", BmwFormat::Ds2, ds2Ident, sizeof(ds2Ident));
+  }
+  t.step++;
+  publish();
+  updateShared([&](SharedState &s) {
+    s.link = t.kwp || t.ds2 ? LinkState::Ok : LinkState::Failed;
+  });
+
+  for (uint8_t i = 0; t.kwp && i < BMW_BLOCK_COUNT; i++) {
+    if (appMode != AppMode::BmwTest) {
+      return;
+    }
+    char name[64];
+    snprintf(name, sizeof(name), "Block %02X %s", BMW_BLOCKS[i].id, BMW_BLOCKS[i].name);
+    const uint8_t read[] = {KWP_READ_BLOCK, BMW_BLOCKS[i].id};
+    request(name, BmwFormat::Kwp, read, sizeof(read));
+    t.blocks += x.result == BmwResult::Ok;
+    t.step++;
+    publish();
+  }
+  if (appMode != AppMode::BmwTest) {
+    return;
+  }
+
+  report.printf("\nKWP2000*: %s, DS2: %s, blocks read: %u of %u\n", t.kwp ? "yes" : "no",
+                t.ds2 ? "yes" : "no", t.blocks, BMW_BLOCK_COUNT);
+  bool saved = saveBmwReport(report);
+  updateShared([&](SharedState &s) {
+    s.bmw.saved = saved;
+    s.bmw.state = BmwState::Done;
+  });
+}
+
+// Owns the K-line until the user picks another mode. The OBD link must be set up again after.
+void bmwTestMode() {
+  enterMode(AppMode::BmwTest);
+  Serial1.end();
+  Serial1.begin(BMW_BAUD, SERIAL_8E1, PIN_KLINE_RX, PIN_KLINE_TX);
+  while (appMode == AppMode::BmwTest) {
+    if (bmwTestRequested.exchange(false)) {
+      runBmwTest();
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
 void loggerTask(void *) {
   obd.begin(Serial1, PIN_KLINE_RX, PIN_KLINE_TX);
   uint8_t interbyteMs = KLINE_FAST_INTERBYTE_MS;
@@ -819,6 +966,11 @@ void loggerTask(void *) {
   bool pidsReported = false;
 
   for (;;) {
+    if (appMode == AppMode::BmwTest) {
+      bmwTestMode();
+      mode = appMode;
+      enterMode(mode);
+    }
     obd.setIntersymbolWait(interbyteMs);
     updateShared([](SharedState &s) { s.link = LinkState::Connecting; });
     Serial.println("K-line: initializing (5-baud init, takes a few seconds)...");
@@ -852,6 +1004,9 @@ void loggerTask(void *) {
         serviceLoggingRequest();
       }
 
+      if (appMode == AppMode::BmwTest) {
+        break;
+      }
       if (appMode != mode) {
         mode = appMode;
         enterMode(mode);
@@ -887,6 +1042,11 @@ void loggerTask(void *) {
       }
     }
 
+    if (appMode == AppMode::BmwTest) {
+      SdLock lock;
+      serviceLoggingRequest(); // closes a log that was open when the mode changed
+      continue;
+    }
     Serial.println("K-line: link LOST, will retry");
     if (!anyGood && interbyteMs < KLINE_SAFE_INTERBYTE_MS) {
       interbyteMs = KLINE_SAFE_INTERBYTE_MS;
@@ -971,9 +1131,9 @@ constexpr int16_t BODY_Y = STATUS_H;
 constexpr int16_t BODY_H = BUTTON_Y - STATUS_H;
 
 // Menu: one large button per mode, and one for the parameter picker.
-constexpr int16_t MENU_ITEM_Y = 80;
-constexpr int16_t MENU_ITEM_H = 72;
-constexpr int16_t MENU_ITEM_PITCH = 78;
+constexpr int16_t MENU_ITEM_Y = 76;
+constexpr int16_t MENU_ITEM_H = 56;
+constexpr int16_t MENU_ITEM_PITCH = 61;
 
 // Parameter picker: every catalog entry on one page.
 constexpr uint8_t PICK_COLS = 3;
@@ -1093,9 +1253,9 @@ void drawMenuItem(uint8_t index, const char *title, const char *detail, uint16_t
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_TEXT);
   lcd.setFont(&fonts::Font4);
-  lcd.drawString(title, SCREEN_W / 2, y + 26);
+  lcd.drawString(title, SCREEN_W / 2, y + 19);
   lcd.setFont(&fonts::Font2);
-  lcd.drawString(detail, SCREEN_W / 2, y + 54);
+  lcd.drawString(detail, SCREEN_W / 2, y + 43);
 }
 
 // The columns of an open log are fixed, so parameters cannot change while logging.
@@ -1105,15 +1265,20 @@ void drawMenu(bool logging) {
   lcd.setFont(&fonts::Font2);
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_DIM);
-  lcd.drawString("MENU", SCREEN_W / 2, 64);
-  bool codes = appMode == AppMode::Codes;
-  drawMenuItem(0, "LOGGING", codes ? "Live values and SD log" : "Current mode",
-               codes ? C_BTN_MENU : C_BTN_OFF);
+  lcd.drawString("MENU", SCREEN_W / 2, 62);
+  const AppMode mode = appMode;
+  const bool codes = mode == AppMode::Codes;
+  const bool bmw = mode == AppMode::BmwTest;
+  drawMenuItem(0, "LOGGING", mode == AppMode::Logging ? "Current mode" : "Live values and SD log",
+               mode == AppMode::Logging ? C_BTN_OFF : C_BTN_MENU);
   drawMenuItem(1, "CODE SCAN",
                codes ? "Current mode" : (logging ? "Stops the current log" : "Read and clear codes"),
                codes ? C_BTN_OFF : C_BTN_MENU);
   drawMenuItem(2, "PARAMETERS", logging ? "Stop logging first" : "Choose what is logged",
                logging ? C_BTN_DISABLED : C_BTN_MENU);
+  drawMenuItem(3, "BMW TEST",
+               bmw ? "Current mode" : (logging ? "Stops the current log" : "Find BMW engine data"),
+               bmw ? C_BTN_OFF : C_BTN_MENU);
 }
 
 // ------------------------------------------------------ parameter picker ----
@@ -1324,6 +1489,44 @@ void drawCodesBody(const SharedState &s) {
   }
 }
 
+void drawBmwBody(const SharedState &s) {
+  const BmwTestState &t = s.bmw;
+  char text[40];
+  lcd.fillRect(0, BODY_Y, SCREEN_W, BODY_H, C_BG);
+  if (t.state == BmwState::Waiting) {
+    drawCodesMessage("PLEASE WAIT", C_DIM, "Finishing the last K-line task");
+    return;
+  }
+  if (t.state == BmwState::Running) {
+    snprintf(text, sizeof(text), "Request %u of %u", t.step + 1, t.steps);
+    drawCodesMessage("TESTING...", C_WARN,
+                     t.step == 0 ? "Waiting for a quiet K-line first" : text);
+    return;
+  }
+
+  if (!t.kwp && !t.ds2) {
+    drawCodesMessage("NO ANSWER", C_BAD,
+                     t.badEcho ? "K-line fault: check the wiring" : "Is the ignition on?");
+  } else {
+    snprintf(text, sizeof(text), "%u of %u data blocks read", t.blocks, BMW_BLOCK_COUNT);
+    drawCodesMessage(t.kwp && t.ds2 ? "KWP + DS2" : (t.kwp ? "KWP2000 OK" : "DS2 OK"), C_GOOD,
+                     t.kwp ? text : "Blocks need KWP2000");
+  }
+  lcd.setTextColor(t.saved ? C_TEXT : C_BAD);
+  snprintf(text, sizeof(text), "Saved to %s", t.fileName);
+  lcd.drawString(t.saved ? text : "NOT SAVED: check the SD card", SCREEN_W / 2, 210);
+}
+
+void drawBmwButton(bool enabled) {
+  buttonSpr.fillSprite(C_BG);
+  buttonSpr.fillRoundRect(4, 0, SCREEN_W - 8, BUTTON_H, 8, enabled ? C_BTN_OFF : C_BTN_DISABLED);
+  buttonSpr.setFont(&fonts::Font4);
+  buttonSpr.setTextColor(enabled ? C_TEXT : C_DIM);
+  buttonSpr.setTextDatum(lgfx::middle_center);
+  buttonSpr.drawString("RUN AGAIN", SCREEN_W / 2, BUTTON_H / 2);
+  buttonSpr.pushSprite(0, BUTTON_Y);
+}
+
 void drawButton(bool linkOk, bool requested) {
   uint16_t color = !linkOk ? C_BTN_DISABLED : (requested ? C_BTN_ON : C_BTN_OFF);
   const char *label = !linkOk ? "NO K-LINE"
@@ -1359,6 +1562,7 @@ uint32_t lastPickRevision = 0;
 
 void renderLogging(const SharedState &s);
 void renderCodes(const SharedState &s);
+void renderBmwTest(const SharedState &s);
 
 bool codesChanged(const CodesState &a, const CodesState &b) {
   return a.state != b.state || a.clearResult != b.clearResult || a.statusKnown != b.statusKnown ||
@@ -1406,6 +1610,8 @@ void renderIfChanged() {
     }
   } else if (mode == AppMode::Codes) {
     renderCodes(s);
+  } else if (mode == AppMode::BmwTest) {
+    renderBmwTest(s);
   } else {
     renderLogging(s);
   }
@@ -1430,6 +1636,15 @@ void renderCodes(const SharedState &s) {
   }
   lastCodesPage = codesPage;
   lastCodesEnabled = enabled;
+}
+
+void renderBmwTest(const SharedState &s) {
+  const BmwTestState &now = s.bmw;
+  const BmwTestState &before = lastDrawn.bmw;
+  if (firstDraw || now.state != before.state || now.step != before.step) {
+    drawBmwBody(s);
+    drawBmwButton(now.state == BmwState::Done);
+  }
 }
 
 void renderLogging(const SharedState &s) {
@@ -1484,14 +1699,25 @@ void handleTap(int32_t x, int32_t y) {
   }
 
   if (screen == Screen::Menu) {
-    if (y >= MENU_ITEM_Y && y < MENU_ITEM_Y + MENU_ITEM_H) {
+    const int32_t offset = y - MENU_ITEM_Y;
+    if (offset < 0 || offset % MENU_ITEM_PITCH >= MENU_ITEM_H) {
+      return; // above the buttons, or in the gap between two
+    }
+    switch (offset / MENU_ITEM_PITCH) {
+    case 0:
       selectMode(AppMode::Logging);
-    } else if (y >= MENU_ITEM_Y + MENU_ITEM_PITCH &&
-               y < MENU_ITEM_Y + MENU_ITEM_PITCH + MENU_ITEM_H) {
+      break;
+    case 1:
       selectMode(AppMode::Codes);
-    } else if (y >= MENU_ITEM_Y + 2 * MENU_ITEM_PITCH &&
-               y < MENU_ITEM_Y + 2 * MENU_ITEM_PITCH + MENU_ITEM_H && !paramsLocked(snapshot())) {
-      openParamPicker();
+      break;
+    case 2:
+      if (!paramsLocked(snapshot())) {
+        openParamPicker();
+      }
+      break;
+    case 3:
+      selectMode(AppMode::BmwTest);
+      break;
     }
   } else if (screen == Screen::Params) {
     if (onButton) {
@@ -1528,6 +1754,10 @@ void handleTap(int32_t x, int32_t y) {
     } else if (!onButton && y >= CODES_GRID_Y) {
       codesPage = (codesPage + 1) % codesPageCount(s);
     }
+  } else if (appMode == AppMode::BmwTest) {
+    if (onButton && s.bmw.state == BmwState::Done) {
+      bmwTestRequested = true;
+    }
   } else if (onButton && s.link == LinkState::Ok) {
     bool next = !loggingRequested;
     loggingRequested = next;
@@ -1561,13 +1791,13 @@ constexpr Rgb LED_RED = {255, 0, 0};      // no K-line
 constexpr Rgb LED_YELLOW = {255, 200, 0}; // no SD card
 constexpr Rgb LED_AMBER = {255, 60, 0};   // armed: K-line up, logging not started
 constexpr Rgb LED_GREEN = {0, 255, 0};    // logging
-constexpr Rgb LED_BLUE = {0, 0, 255};     // code scan mode, K-line up
+constexpr Rgb LED_BLUE = {0, 0, 255};     // code scan or BMW test, ECU answering
 
 Rgb indicatorColor(const SharedState &s) {
   if (s.link != LinkState::Ok) {
     return LED_RED;
   }
-  if (appMode == AppMode::Codes) {
+  if (appMode != AppMode::Logging) {
     return LED_BLUE;
   }
   if (!s.sdMounted || s.sdError) {

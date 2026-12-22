@@ -51,9 +51,9 @@ the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging and code scanning, or to choose the
-logged parameters. The unit always
-boots into logging mode. Switching to code scanning stops and closes the current log.
+Tap **MENU** at the top right to switch between logging, code scanning and the BMW test, or to
+choose the logged parameters. The unit always
+boots into logging mode. Switching to another mode stops and closes the current log.
 
 ### Choosing parameters on the device
 
@@ -74,6 +74,20 @@ back afterwards, so what you see is what the ECU still holds.
 
 "READ FAILED" means the ECU did not answer. It is never shown as "NO CODES".
 
+### BMW test mode
+
+Finds out what the engine ECU answers over BMW's own diagnostic protocol. It only sends
+identification and read requests, so it changes nothing in the ECU. It has not been tried on a car
+yet.
+
+Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by itself. It waits about
+6 seconds for the ECU to end its OBD session, asks for the ECU's identification in two message
+formats, then reads each known data block. The raw messages are saved to `BMW_0.TXT`, `BMW_1.TXT`
+and so on, and printed on the serial monitor. **RUN AGAIN** makes another file, for example with
+the engine running.
+
+"NO ANSWER" means the ECU did not reply in either format.
+
 ### Status LED
 
 | Colour | Meaning |
@@ -82,7 +96,7 @@ back afterwards, so what you see is what the ECU still holds.
 | Yellow | K-line is up, but there is no SD card or the last write failed |
 | Amber | Ready: K-line and SD card are up, logging not started |
 | Green | Logging |
-| Blue | Code scan mode, K-line is up |
+| Blue | Code scan or BMW test mode, and the ECU is answering |
 
 ## Configuration
 
