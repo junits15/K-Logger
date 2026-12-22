@@ -1133,7 +1133,8 @@ constexpr int16_t CODES_GRID_Y = 100;
 constexpr uint8_t CODES_PER_PAGE = 8;
 
 // Send logs: a heading, a QR code, and two lines of text.
-constexpr int16_t QR_SIZE = 148; // 4 pixels per module, with the margin scanners need
+constexpr int16_t QR_SIZE = 116; // 4 pixels per module for up to 53 characters
+constexpr int16_t QR_MARGIN = 16; // scanners need 4 white modules around the code
 constexpr int16_t QR_Y = 74;
 
 constexpr uint16_t C_BG = 0x0000;
@@ -1526,7 +1527,9 @@ void drawTransferBody(const TransferState &t) {
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_TEXT);
   lcd.drawString(joined ? "2. Scan to open the page" : "1. Scan to join the Wi-Fi", SCREEN_W / 2, 61);
-  lcd.qrcode(qr, (SCREEN_W - QR_SIZE) / 2, QR_Y, QR_SIZE, 1, true);
+  const int16_t box = QR_SIZE + 2 * QR_MARGIN;
+  lcd.fillRect((SCREEN_W - box) / 2, QR_Y, box, box, TFT_WHITE);
+  lcd.qrcode(qr, (SCREEN_W - QR_SIZE) / 2, QR_Y + QR_MARGIN, QR_SIZE, 1);
   lcd.setTextColor(C_TEXT);
   lcd.drawString(line, SCREEN_W / 2, 233);
   if (!joined) {
