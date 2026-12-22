@@ -72,13 +72,13 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | --- | --- | --- | --- | --- | --- | --- |
 | 0x16 | 0-1 | Air mass (MAF_KGH) | 0.25 | 0 | kg/h | ISTA |
 | 0x19 | 4-5 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms | ISTA |
-| 0x14 | 0-1 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V | order |
+| 0x14 | 0-1 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V | ISTA |
 | 0x14 | 2-3 | Knock ignition correction (IGA_CYL_KNK0) | 0.001459144 | 0 | deg | order |
-| 0x14 | 4, 5 | Knock window start, length | 1 | 0 | deg | order |
-| 0x14 | 6-7 | Knock window energy (KNK_EGY_0) | 1 | 0 | - | order |
-| 0x14 | 8 | Knock noise level (KNKS_0) | 1 | 0 | - | order |
+| 0x14 | 4, 5 | Knock window start, length | 1 | 0 | deg | ISTA |
+| 0x14 | 6-7 | Knock window energy (KNK_EGY_0) | 1 | 0 | - | ISTA |
+| 0x14 | 8 | Knock noise level (KNKS_0) | 1 | 0 | - | ISTA |
 | 0x14 | 9-12 | Ignition angle, cylinders 1, 2, 3, 4 | -0.375 | 72 | deg | ISTA |
-| 0x14 | 13 | Ignition angle set point (IGA_SP) | 0.375 | -23.625 | deg | order |
+| 0x14 | 13 | Ignition angle set point (IGA_SP) | 0.375 | -23.625 | deg | ISTA |
 | 0x18 | 0 | Battery voltage | 0.11294118 | 0 | V | order |
 | 0x18 | 1 | Vehicle speed | 1 | 0 | km/h | order |
 | 0x18 | 2-3 | Engine speed | 1 | 0 | rpm | ISTA |
@@ -88,16 +88,16 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | 0x13 | 4-5 | Pressure before the throttle (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
 | 0x17 | 0-1 | Short term fuel trim (signed) | 0.001525902 | 0 | % | ISTA |
 
-- **ISTA** = matches the value ISTA showed. In idle data the four ignition angles were always equal,
-  so the cylinder order is from the file.
+- **ISTA** = matches the value ISTA showed. All readings are at idle. The four ignition angles were
+  always equal there, so the cylinder order is from the file.
 - **order** = ISTA did not show it. Placed by the order in the EDIABAS file, which fits the payload
-  length exactly. The ignition set point agrees with the ignition angle in all 30 samples. The knock
-  bytes are the least certain: the correction was always
-  0 at idle, so its position and sign are unproven.
+  length exactly.
+- The knock ignition correction was always 0. Every other byte of the block is accounted for, so its
+  position is sound, but its sign and scale are untested.
 - There is no air mass meter, so air mass is the ECU's own calculation.
 
 ### Next steps
-1. Capture revs and load, to settle knock.
+1. Capture revs and load, to check the knock ignition correction and the cylinder order.
 2. Run the BMW test on the logger, for the read speed.
 3. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
