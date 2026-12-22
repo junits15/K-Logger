@@ -2,10 +2,12 @@
 
 A standalone OBD-II data logger for cars that use the ISO 9141-2 K-line. It runs on a
 JC2432W328C board ("Cheap Yellow Display": ESP32, 2.8" ST7789 touchscreen, microSD) and does
-four things:
+five things:
 
 - polls engine parameters over the K-line
 - reads an external wideband lambda sensor through the ADC
+- on a BMW/MINI with the Siemens EMS2000 ECU, reads the engine's own data, such as air mass,
+  injection time and knock
 - shows live values on screen and logs them to CSV on the SD card
 - reads and clears diagnostic trouble codes
 
@@ -51,15 +53,35 @@ the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging, code scanning and the BMW test, or to
+Tap **MENU** at the top right to switch between logging, BMW logging, code scanning and the BMW test, or to
 choose the logged parameters. The unit always
 boots into logging mode. Switching to another mode stops and closes the current log.
+
+### BMW logging mode
+
+Works like normal logging, with its own parameter list, but reads the engine ECU over BMW's own
+protocol on the same wiring. It takes about 6 seconds to connect, because the ECU has to end its
+OBD session first. It only reads; it changes nothing in the ECU. Made for a 2006 R53, and not yet
+run on the car. The decoding matches BMW's ISTA software in every reading of a capture from that car.
+
+The ECU sends values in blocks, so the rate depends on how many blocks are read, not how many
+values. The default list reads five blocks every pass: engine speed, manifold pressure, air mass,
+injection time, knock and ignition angles all come with them. At 9600 baud, expect about 5 rows a
+second at best. Leaving out everything that needs a block (see
+[include/bmw_params.h](include/bmw_params.h)) makes it faster.
+
+- **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
+- **KnockCor** is the ignition correction for knock. Negative means timing was pulled.
+- **KnockLvl** is the background noise level, not a count of knocks.
+- **Speed** and **ClLoop** (1 = closed loop fuelling) are unverified.
+- **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
 
 ### Choosing parameters on the device
 
 Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on (green) or off, then **SAVE**. The
 change applies right away and is saved to `KCONFIG.TXT`. Parameters already in the list keep their
-order, and new ones go at the end; the first 12 are shown on screen. Stop logging first: the
+order, and new ones go at the end. In BMW logging mode this edits the BMW list, and a third button
+at the bottom turns the page; the first 12 are shown on screen. Stop logging first: the
 columns of an open log cannot change. If there is no card, the choice lasts until power-off.
 
 ### Code scan mode
@@ -104,7 +126,7 @@ the engine running.
 
 On first boot with a card inserted, the logger writes `KCONFIG.TXT` to the card. The file lists
 every available parameter in its comments. List the parameters to log under `[LOG]`, one per
-line, up to 20:
+line:
 
 ```
 [LOG]
@@ -126,6 +148,8 @@ Available parameters:
 
 - **K-line:** `FuelSys`, `Load`, `Cool`, `STFT1`, `LTFT1`, `STFT2`, `LTFT2`, `MAP`, `RPM`, `Speed`,
   `Timing`, `IAT`, `MAF`, `Throttle`
+- **BMW logging:** under `[BMW]` instead of `[LOG]`, with its own names, listed in
+  [include/bmw_params.h](include/bmw_params.h). Without a `[BMW]` section the built-in list is used.
 - **Analog (GPIO35):** `LAMBDA_V` (sensor volts), `LAMBDA`, `AFR`
 
 `FuelSys` is the fuel system status, logged as a code: 1 = open loop (warming up), 2 = closed loop,
@@ -133,7 +157,7 @@ Available parameters:
 trims are only meaningful in closed loop.
 
 The logger only changes an existing `KCONFIG.TXT` when you save parameters on the device, and then
-only the entries under `[LOG]`. To get the default list back, delete the
+only the entries of the list you edited. To get the default list back, delete the
 file and reboot. With no card, the logger uses the built-in defaults.
 
 ### Supported PIDs: `PIDS.TXT`

@@ -146,7 +146,8 @@ struct BmwExchange {
 
 // Sends one request after gapMs of quiet and waits for its reply. payloadLen is at most 11.
 inline void bmwExchange(Stream &port, const uint8_t *payload, uint8_t payloadLen,
-                        uint32_t gapMs, BmwExchange &x) {
+                        uint32_t gapMs, BmwExchange &x,
+                        uint32_t replyTimeoutMs = BMW_REPLY_TIMEOUT_MS) {
   x.txLen = bmwBuildRequest(payload, payloadLen, x.tx);
   x.rxLen = 0;
   x.ms = 0;
@@ -170,7 +171,7 @@ inline void bmwExchange(Stream &port, const uint8_t *payload, uint8_t payloadLen
 
   for (uint8_t i = 0; i <= BMW_MAX_PENDING; i++) {
     x.rxLen = 0;
-    port.setTimeout(BMW_REPLY_TIMEOUT_MS);
+    port.setTimeout(replyTimeoutMs);
     size_t want = 0;
     while (x.rxLen < sizeof(x.rx) && port.readBytes(x.rx + x.rxLen, 1) == 1) {
       x.rxLen++;

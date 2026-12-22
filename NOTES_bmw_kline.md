@@ -99,6 +99,6 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 - There is no air mass meter, so air mass is the ECU's own calculation.
 
 ### Next steps
-1. Run the BMW test on the logger, for the read speed.
-2. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+1. Run the BMW test and BMW logging on the car. Check speed (block 0x18 byte 1) while driving.
+2. Go faster if needed. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
