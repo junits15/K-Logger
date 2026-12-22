@@ -4,18 +4,22 @@
 // Core 1: Arduino loop - display and touch (never touches the K-line or SD card).
 // The two sides only share a small snapshot guarded by a spinlock, plus the mode and the
 // requests set by the touch buttons.
+// Send-logs mode pauses the K-line and turns on Wi-Fi, which is off at all other times.
 
 #include <Arduino.h>
 #include <OBD9141.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
 #include <StreamString.h>
+#include <WiFi.h>
 #include <atomic>
 
 #include "bmw_diag.h"
 #include "bmw_params.h"
 #include "board.h"
 #include "dtc.h"
+#include "log_server.h"
 #include "pids.h"
 #include "supported_pids.h"
 
@@ -141,6 +145,12 @@ constexpr const char *SD_LOG_PREFIX = "KLOG_"; // files are KLOG_0.CSV, KLOG_1.C
 constexpr const char *SD_LOG_SUFFIX = ".CSV";
 constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is unreliable
 
+// ---- Wi-Fi ------------------------------------------------------------------
+//
+// Name of the network the logger makes in send-logs mode. Each unit makes up its own password
+// the first time, keeps it, and shows it on screen.
+constexpr const char *WIFI_NAME = "K-Logger";
+
 // =============================================================================
 // END OF USER SETTINGS
 // =============================================================================
@@ -215,12 +225,15 @@ uint8_t screenDecimals(const PidCatalogEntry *entry) {
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
 // The unit always boots into Logging.
-enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog };
+enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog, SendLogs };
 
 bool isLogMode(AppMode mode) { return mode == AppMode::Logging || mode == AppMode::BmwLog; }
 
-// These talk to the ECU at 9600 baud; the others use an OBD link.
+// These talk to the ECU at 9600 baud, in its own protocol.
 bool isBmwMode(AppMode mode) { return mode == AppMode::BmwTest || mode == AppMode::BmwLog; }
+
+// These use the OBD link that the logger task sets up.
+bool isObdMode(AppMode mode) { return mode == AppMode::Logging || mode == AppMode::Codes; }
 
 ParamList &paramsFor(AppMode mode) { return isBmwMode(mode) ? bmwParams : obdParams; }
 
@@ -248,6 +261,19 @@ struct BmwTestState {
   char fileName[20];
 };
 
+enum class WifiState : uint8_t { Off, Starting, Ready, Failed };
+
+constexpr uint8_t WIFI_PASSWORD_LEN = 8; // the shortest WPA2 allows
+
+struct TransferState {
+  WifiState wifi;
+  uint8_t phones; // connected to our network
+  char password[WIFI_PASSWORD_LEN + 1];
+  char address[16];
+  SendState send; // of the last file asked for
+  char fileName[LOG_SERVER_NAME_MAX];
+};
+
 struct SharedState {
   AppMode mode; // what the logger task is doing, and so what values belong to
   int32_t values[MAX_LOG_PARAMS]; // fixed point, see valueDecimals()
@@ -260,9 +286,11 @@ struct SharedState {
   char logName[20];
   CodesState codes;
   BmwTestState bmw;
+  TransferState transfer;
 };
 
-// Only the logger task and the SD monitor task touch the card; this serializes them.
+// Serializes the users of the card: the logger and SD monitor tasks, the log server, and the UI
+// when it saves parameters.
 SemaphoreHandle_t sdMutex;
 
 struct SdLock {
@@ -952,7 +980,8 @@ void enterMode(AppMode mode) {
     s.codes = {};
     s.bmw = {};
   });
-  static const char *const NAMES[] = {"logging", "code scan", "BMW test", "BMW logging"};
+  static const char *const NAMES[] = {"logging", "code scan", "BMW test", "BMW logging",
+                                      "send logs"};
   Serial.printf("Mode: %s\n", NAMES[(uint8_t)mode]);
 }
 
@@ -1166,6 +1195,16 @@ void bmwTestMode() {
   }
 }
 
+// Leaves the K-line alone until the user picks another mode. The ECU drops the link meanwhile, so
+// it must be set up again after.
+void waitWhileSendingLogs() {
+  enterMode(AppMode::SendLogs);
+  updateShared([](SharedState &s) { s.link = LinkState::Connecting; });
+  while (appMode == AppMode::SendLogs) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
 // Logs values from the ECU's BMW data blocks until the user picks another mode.
 void bmwLogMode() {
   static BmwExchange x; // too big for the task stack
@@ -1223,6 +1262,10 @@ void loggerTask(void *) {
       bmwLogMode();
       continue;
     }
+    if (wanted == AppMode::SendLogs) {
+      waitWhileSendingLogs();
+      continue;
+    }
     if (wanted != runMode) {
       enterMode(wanted);
     }
@@ -1256,7 +1299,7 @@ void loggerTask(void *) {
       applyLoggingRequest();
 
       const AppMode next = appMode;
-      if (isBmwMode(next)) {
+      if (!isObdMode(next)) {
         break;
       }
       if (next != runMode) {
@@ -1283,7 +1326,7 @@ void loggerTask(void *) {
       }
     }
 
-    if (isBmwMode(appMode)) {
+    if (!isObdMode(appMode)) {
       applyLoggingRequest(); // closes a log that was open when the mode changed
       continue;
     }
@@ -1299,8 +1342,8 @@ void loggerTask(void *) {
 // Without a card-detect switch, presence is inferred: while idle, opening the root directory
 // forces a status command to the card, which fails once the card is gone. While unmounted,
 // remounting is retried until a card answers. Runs separately from the logger task because
-// K-line init blocks that task for seconds. Never touches the card while a log is open;
-// write errors cover that case.
+// K-line init blocks that task for seconds. Never touches the card while a log is open or a file
+// is being sent; write and read errors cover those cases.
 constexpr uint32_t SD_PROBE_INTERVAL_MS = 1000;
 constexpr uint32_t SD_REMOUNT_INTERVAL_MS = 2000;
 
@@ -1309,7 +1352,7 @@ void sdMonitorTask(void *) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(SD_PROBE_INTERVAL_MS));
     SdLock lock;
-    if (logFile) {
+    if (logFile || logServerUsingCard) {
       continue;
     }
 
@@ -1337,6 +1380,95 @@ void sdMonitorTask(void *) {
   }
 }
 
+// ------------------------------------------------------------- send logs ----
+
+// Returns this unit's Wi-Fi password, making one up the first time. Wi-Fi must be on already:
+// the radio is what makes esp_random() truly random.
+String wifiPassword() {
+  Preferences prefs;
+  prefs.begin("klogger");
+  String password = prefs.getString("wifipass", "");
+  if (password.length() != WIFI_PASSWORD_LEN) {
+    const char letters[] = "abcdefghjkmnpqrstuvwxyz23456789"; // none that look alike
+    password = "";
+    for (uint8_t i = 0; i < WIFI_PASSWORD_LEN; i++) {
+      password += letters[esp_random() % (sizeof(letters) - 1)];
+    }
+    prefs.putString("wifipass", password);
+  }
+  prefs.end();
+  return password;
+}
+
+bool startTransfer() {
+  updateShared([](SharedState &s) {
+    s.transfer = {};
+    s.transfer.wifi = WifiState::Starting;
+  });
+  LogServerHooks hooks = {};
+  hooks.cardMutex = sdMutex;
+  hooks.cardReady = [] {
+    return appMode == AppMode::SendLogs && !logFile && snapshot().sdMounted;
+  };
+  hooks.onSend = [](const char *fileName, SendState state) {
+    if (state != SendState::Sending) {
+      Serial.printf("Wi-Fi: %s %s\n", fileName, state == SendState::Sent ? "sent" : "NOT sent");
+    }
+    updateShared([&](SharedState &s) {
+      s.transfer.send = state;
+      strlcpy(s.transfer.fileName, fileName, sizeof(s.transfer.fileName));
+    });
+  };
+
+  WiFi.persistent(false);
+  if (!WiFi.mode(WIFI_AP)) {
+    return false;
+  }
+  String password = wifiPassword();
+  if (!WiFi.softAP(WIFI_NAME, password) || !startLogServer(hooks)) {
+    return false;
+  }
+  String address = WiFi.softAPIP().toString();
+  Serial.printf("Wi-Fi: network %s is on, page at http://%s\n", WIFI_NAME, address.c_str());
+  updateShared([&](SharedState &s) {
+    strlcpy(s.transfer.password, password.c_str(), sizeof(s.transfer.password));
+    strlcpy(s.transfer.address, address.c_str(), sizeof(s.transfer.address));
+    s.transfer.wifi = WifiState::Ready;
+  });
+  return true;
+}
+
+void stopTransfer() {
+  stopLogServer();
+  WiFi.mode(WIFI_OFF);
+  Serial.println("Wi-Fi: off");
+}
+
+// Turns Wi-Fi on and off with the mode. Runs in its own task because both take a while, and the
+// logger task can be busy for seconds with K-line init.
+void transferTask(void *) {
+  bool on = false;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+    bool wanted = appMode == AppMode::SendLogs;
+    if (wanted && !on) {
+      on = true;
+      if (!startTransfer()) {
+        Serial.println("Wi-Fi: could not start");
+        stopTransfer();
+        updateShared([](SharedState &s) { s.transfer.wifi = WifiState::Failed; });
+      }
+    } else if (!wanted && on) {
+      on = false;
+      stopTransfer();
+      updateShared([](SharedState &s) { s.transfer = {}; });
+    } else if (on && snapshot().transfer.wifi == WifiState::Ready) {
+      uint8_t phones = WiFi.softAPgetStationNum();
+      updateShared([&](SharedState &s) { s.transfer.phones = phones; });
+    }
+  }
+}
+
 // -------------------------------------------------------------------- UI ----
 
 LGFX lcd;
@@ -1360,9 +1492,9 @@ constexpr int16_t BODY_Y = STATUS_H;
 constexpr int16_t BODY_H = BUTTON_Y - STATUS_H;
 
 // Menu: one large button per mode, and one for the parameter picker.
-constexpr int16_t MENU_ITEM_Y = 72;
-constexpr int16_t MENU_ITEM_H = 45;
-constexpr int16_t MENU_ITEM_PITCH = 49;
+constexpr int16_t MENU_ITEM_Y = BODY_Y + 4;
+constexpr int16_t MENU_ITEM_H = 41;
+constexpr int16_t MENU_ITEM_PITCH = 44;
 
 // Parameter picker: a grid of catalog entries, in pages if they do not all fit.
 constexpr uint8_t PICK_COLS = 3;
@@ -1373,11 +1505,17 @@ constexpr int16_t PICK_H = 35;
 constexpr uint8_t PICK_PER_PAGE = PICK_COLS * PICK_ROWS;
 static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS && BMW_CATALOG_SIZE <= MAX_LOG_PARAMS,
               "every parameter must be loggable at once");
+static_assert(MENU_ITEM_Y + 5 * MENU_ITEM_PITCH + MENU_ITEM_H <= 320, "menu is too tall");
 static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlaps the buttons");
 
 // Code list: a two-column grid under two header lines.
 constexpr int16_t CODES_GRID_Y = 100;
 constexpr uint8_t CODES_PER_PAGE = 8;
+
+// Send logs: a heading, a QR code, and two lines of text.
+constexpr int16_t QR_SIZE = 116; // 4 pixels per module for up to 53 characters
+constexpr int16_t QR_MARGIN = 16; // scanners need 4 white modules around the code
+constexpr int16_t QR_Y = 74;
 
 constexpr uint16_t C_BG = 0x0000;
 constexpr uint16_t C_CELL = 0x10A2;
@@ -1403,7 +1541,10 @@ void drawStatus(const SharedState &s) {
 
   const char *linkText = "CONNECTING...";
   uint16_t linkColor = C_WARN;
-  if (s.link == LinkState::Ok) {
+  if (appMode == AppMode::SendLogs) {
+    linkText = "PAUSED";
+    linkColor = C_DIM;
+  } else if (s.link == LinkState::Ok) {
     linkText = "CONNECTED";
     linkColor = C_GOOD;
   } else if (s.link == LinkState::Failed) {
@@ -1485,17 +1626,14 @@ void drawMenuItem(uint8_t index, const char *title, const char *detail, uint16_t
   lcd.setFont(&fonts::Font4);
   lcd.drawString(title, SCREEN_W / 2, y + 14);
   lcd.setFont(&fonts::Font2);
-  lcd.drawString(detail, SCREEN_W / 2, y + 35);
+  lcd.drawString(detail, SCREEN_W / 2, y + 32);
 }
 
-// The columns of an open log are fixed, so parameters cannot change while logging.
-bool paramsLocked(const SharedState &s) { return s.logging || loggingRequested; }
+// The columns of an open log are fixed, so parameters cannot change while logging. Logs can only be
+// sent when none is being written.
+bool loggingActive(const SharedState &s) { return s.logging || loggingRequested; }
 
 void drawMenu(bool logging) {
-  lcd.setFont(&fonts::Font2);
-  lcd.setTextDatum(lgfx::middle_center);
-  lcd.setTextColor(C_DIM);
-  lcd.drawString("MENU", SCREEN_W / 2, 60);
   const AppMode mode = appMode;
   auto modeItem = [&](uint8_t index, AppMode itemMode, const char *title, const char *detail) {
     const bool current = mode == itemMode;
@@ -1513,7 +1651,15 @@ void drawMenu(bool logging) {
                : isBmwMode(mode) ? "Choose what BMW logging logs"
                                  : "Choose what is logged",
                logging ? C_BTN_DISABLED : C_BTN_MENU);
-  modeItem(4, AppMode::BmwTest, "BMW TEST", "Save raw engine data");
+  const bool sending = mode == AppMode::SendLogs;
+  drawMenuItem(4, "SEND LOGS",
+               sending   ? "Current mode"
+               : logging ? "Stop logging first"
+                         : "To a phone, over Wi-Fi",
+               sending   ? C_BTN_OFF
+               : logging ? C_BTN_DISABLED
+                         : C_BTN_MENU);
+  modeItem(5, AppMode::BmwTest, "BMW TEST", "Save raw engine data");
 }
 
 // ------------------------------------------------------ parameter picker ----
@@ -1782,27 +1928,84 @@ void drawBmwBody(const SharedState &s) {
   lcd.drawString(t.saved ? text : "NOT SAVED: check the SD card", SCREEN_W / 2, 210);
 }
 
-void drawBmwButton(bool enabled) {
+void drawWideButton(const char *label, uint16_t color, uint16_t textColor) {
   buttonSpr.fillSprite(C_BG);
-  buttonSpr.fillRoundRect(4, 0, SCREEN_W - 8, BUTTON_H, 8, enabled ? C_BTN_OFF : C_BTN_DISABLED);
+  buttonSpr.fillRoundRect(4, 0, SCREEN_W - 8, BUTTON_H, 8, color);
   buttonSpr.setFont(&fonts::Font4);
-  buttonSpr.setTextColor(enabled ? C_TEXT : C_DIM);
+  buttonSpr.setTextColor(textColor);
   buttonSpr.setTextDatum(lgfx::middle_center);
-  buttonSpr.drawString("RUN AGAIN", SCREEN_W / 2, BUTTON_H / 2);
+  buttonSpr.drawString(label, SCREEN_W / 2, BUTTON_H / 2);
   buttonSpr.pushSprite(0, BUTTON_Y);
 }
 
 void drawButton(bool linkOk, bool requested) {
-  uint16_t color = !linkOk ? C_BTN_DISABLED : (requested ? C_BTN_ON : C_BTN_OFF);
-  const char *label = !linkOk ? "NO K-LINE"
-                              : (requested ? "STOP LOGGING" : "START LOGGING");
-  buttonSpr.fillSprite(C_BG);
-  buttonSpr.fillRoundRect(4, 0, SCREEN_W - 8, BUTTON_H, 8, color);
-  buttonSpr.setFont(&fonts::Font4);
-  buttonSpr.setTextColor(linkOk ? C_TEXT : C_DIM);
-  buttonSpr.setTextDatum(lgfx::middle_center);
-  buttonSpr.drawString(label, SCREEN_W / 2, BUTTON_H / 2);
-  buttonSpr.pushSprite(0, BUTTON_Y);
+  if (!linkOk) {
+    drawWideButton("NO K-LINE", C_BTN_DISABLED, C_DIM);
+  } else if (requested) {
+    drawWideButton("STOP LOGGING", C_BTN_ON, C_TEXT);
+  } else {
+    drawWideButton("START LOGGING", C_BTN_OFF, C_TEXT);
+  }
+}
+
+// The first code joins the logger's network. Once a phone has joined, the second opens the page.
+void drawTransferBody(const TransferState &t) {
+  lcd.fillRect(0, BODY_Y, SCREEN_W, BODY_H, C_BG);
+  if (t.wifi == WifiState::Failed) {
+    drawCodesMessage("WI-FI FAILED", C_BAD, "Tap DONE, then try again");
+    return;
+  }
+  if (t.wifi != WifiState::Ready) {
+    drawCodesMessage("STARTING...", C_WARN, "Turning on Wi-Fi");
+    return;
+  }
+
+  const bool joined = t.phones > 0;
+  char qr[64];
+  char line[40];
+  if (joined) {
+    snprintf(qr, sizeof(qr), "http://%s", t.address);
+    strlcpy(line, qr, sizeof(line));
+  } else {
+    snprintf(qr, sizeof(qr), "WIFI:T:WPA;S:%s;P:%s;;", WIFI_NAME, t.password);
+    snprintf(line, sizeof(line), "Wi-Fi name: %s", WIFI_NAME);
+  }
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(C_TEXT);
+  lcd.drawString(joined ? "2. Scan to open the page" : "1. Scan to join the Wi-Fi", SCREEN_W / 2, 61);
+  const int16_t box = QR_SIZE + 2 * QR_MARGIN;
+  lcd.fillRect((SCREEN_W - box) / 2, QR_Y, box, box, TFT_WHITE);
+  lcd.qrcode(qr, (SCREEN_W - QR_SIZE) / 2, QR_Y + QR_MARGIN, QR_SIZE, 1);
+  lcd.setTextColor(C_TEXT);
+  lcd.drawString(line, SCREEN_W / 2, 233);
+  if (!joined) {
+    snprintf(line, sizeof(line), "Password: %s", t.password);
+    lcd.drawString(line, SCREEN_W / 2, 251);
+  }
+}
+
+// Bottom text line once a phone has joined: what happened to the last file.
+void drawTransferProgress(const TransferState &t) {
+  if (t.wifi != WifiState::Ready || t.phones == 0) {
+    return;
+  }
+  char text[LOG_SERVER_NAME_MAX + 16] = "";
+  uint16_t color = C_WARN;
+  if (t.send == SendState::Sending) {
+    snprintf(text, sizeof(text), "Sending %s", t.fileName);
+  } else if (t.send == SendState::Sent) {
+    snprintf(text, sizeof(text), "Sent %s", t.fileName);
+    color = C_GOOD;
+  } else if (t.send == SendState::Failed) {
+    snprintf(text, sizeof(text), "NOT SENT: %s", t.fileName);
+    color = C_BAD;
+  }
+  lcd.fillRect(0, 242, SCREEN_W, 18, C_BG);
+  lcd.setFont(&fonts::Font2);
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(color);
+  lcd.drawString(text, SCREEN_W / 2, 251);
 }
 
 void drawParamsNotSaved() {
@@ -1822,12 +2025,13 @@ Screen lastScreen = Screen::Mode;
 AppMode lastMode = AppMode::Logging;
 uint8_t lastCodesPage = 0;
 bool lastCodesEnabled = false;
-bool lastParamsLocked = false;
+bool lastLoggingActive = false;
 uint32_t lastPickRevision = 0;
 
 void renderLogging(const SharedState &s);
 void renderCodes(const SharedState &s);
 void renderBmwTest(const SharedState &s);
+void renderTransfer(const SharedState &s);
 
 bool codesChanged(const CodesState &a, const CodesState &b) {
   return a.state != b.state || a.clearResult != b.clearResult || a.statusKnown != b.statusKnown ||
@@ -1855,11 +2059,11 @@ void renderIfChanged() {
   }
 
   if (screen == Screen::Menu) {
-    bool locked = paramsLocked(s);
-    if (firstDraw || locked != lastParamsLocked) {
-      drawMenu(locked);
+    bool active = loggingActive(s);
+    if (firstDraw || active != lastLoggingActive) {
+      drawMenu(active);
     }
-    lastParamsLocked = locked;
+    lastLoggingActive = active;
   } else if (screen == Screen::Params) {
     if (firstDraw || pickRevision != lastPickRevision) {
       drawParamPicker();
@@ -1877,6 +2081,8 @@ void renderIfChanged() {
     renderCodes(s);
   } else if (mode == AppMode::BmwTest) {
     renderBmwTest(s);
+  } else if (mode == AppMode::SendLogs) {
+    renderTransfer(s);
   } else {
     renderLogging(s);
   }
@@ -1908,7 +2114,24 @@ void renderBmwTest(const SharedState &s) {
   const BmwTestState &before = lastDrawn.bmw;
   if (firstDraw || now.state != before.state || now.step != before.step) {
     drawBmwBody(s);
-    drawBmwButton(now.state == BmwState::Done);
+    const bool done = now.state == BmwState::Done;
+    drawWideButton("RUN AGAIN", done ? C_BTN_OFF : C_BTN_DISABLED, done ? C_TEXT : C_DIM);
+  }
+}
+
+void renderTransfer(const SharedState &s) {
+  const TransferState &now = s.transfer;
+  const TransferState &before = lastDrawn.transfer;
+  bool bodyChanged =
+      firstDraw || now.wifi != before.wifi || (now.phones > 0) != (before.phones > 0);
+  if (bodyChanged) {
+    drawTransferBody(now);
+  }
+  if (bodyChanged || now.send != before.send || strcmp(now.fileName, before.fileName) != 0) {
+    drawTransferProgress(now);
+  }
+  if (firstDraw) {
+    drawWideButton("DONE", C_BTN_MENU, C_TEXT);
   }
 }
 
@@ -1943,6 +2166,7 @@ void renderLogging(const SharedState &s) {
 
 bool wasTouched = false;
 uint32_t lastTapMs = 0;
+AppMode modeBeforeSending = AppMode::Logging; // DONE goes back to it
 
 void selectMode(AppMode mode) {
   screen = Screen::Mode;
@@ -1982,11 +2206,19 @@ void handleTap(int32_t x, int32_t y) {
       selectMode(AppMode::Codes);
       break;
     case 3:
-      if (!paramsLocked(snapshot())) {
+      if (!loggingActive(snapshot())) {
         openParamPicker();
       }
       break;
     case 4:
+      if (appMode == AppMode::SendLogs) {
+        screen = Screen::Mode;
+      } else if (!loggingActive(snapshot())) {
+        modeBeforeSending = appMode;
+        selectMode(AppMode::SendLogs);
+      }
+      break;
+    case 5:
       selectMode(AppMode::BmwTest);
       break;
     }
@@ -2035,6 +2267,10 @@ void handleTap(int32_t x, int32_t y) {
     if (onButton && s.bmw.state == BmwState::Done) {
       bmwTestRequested = true;
     }
+  } else if (appMode == AppMode::SendLogs) {
+    if (onButton) {
+      selectMode(modeBeforeSending);
+    }
   } else if (onButton && s.link == LinkState::Ok) {
     bool next = !loggingRequested;
     loggingRequested = next;
@@ -2069,8 +2305,12 @@ constexpr Rgb LED_YELLOW = {255, 200, 0}; // no SD card
 constexpr Rgb LED_AMBER = {255, 60, 0};   // armed: K-line up, logging not started
 constexpr Rgb LED_GREEN = {0, 255, 0};    // logging
 constexpr Rgb LED_BLUE = {0, 0, 255};     // code scan or BMW test, ECU answering
+constexpr Rgb LED_CYAN = {0, 255, 255};   // send-logs mode
 
 Rgb indicatorColor(const SharedState &s) {
+  if (appMode == AppMode::SendLogs) {
+    return LED_CYAN;
+  }
   if (s.link != LinkState::Ok) {
     return LED_RED;
   }
@@ -2139,6 +2379,7 @@ void setup() {
   // Logger runs on core 0; the Arduino loop (UI) stays on core 1.
   xTaskCreatePinnedToCore(loggerTask, "logger", 8192, nullptr, 3, nullptr, 0);
   xTaskCreatePinnedToCore(sdMonitorTask, "sdmon", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(transferTask, "transfer", 6144, nullptr, 2, nullptr, 0);
   Serial.println("=== Ready ===");
 }
 
