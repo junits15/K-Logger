@@ -24,3 +24,28 @@ Firmware work to add:
 - Correct init and target/tester addresses.
 - A decode table (request bytes, scaling, units) alongside the PID catalog.
 - Timing adjustments for this ECU.
+
+## 4. R53 findings (December 2026)
+
+Goal: use these logs to help set up a standalone ECU.
+
+### Standard PIDs this car supports
+Read from the ECU by the logger (`PIDS.TXT`). Mask 0x00 = `BE3EB811`, mask 0x20 = `80000000`.
+- Usable for logging: FuelSys 0x03, Load 0x04, Cool 0x05, STFT1 0x06, LTFT1 0x07, MAP 0x0B, RPM 0x0C, Speed 0x0D, Timing 0x0E, IAT 0x0F, Throttle 0x11.
+- Also supported, not in the logger: 0x01, 0x13, 0x14 and 0x15 (O2 sensor volts), 0x1C, 0x21.
+- **Not supported:** MAF 0x10, bank 2 trims 0x08 and 0x09, and everything above 0x21, including absolute load 0x43. There is no usable airflow figure in the standard PIDs.
+
+### What the values mean
+- MAP is measured after the supercharger, so it reads boost: up to 208 kPa in the logs. Use RPM and MAP as the table axes.
+- Load is the ECU's calculated load. It stops at 100% (median MAP about 121 kPa on those rows), so it is no use in boost.
+- The stock O2 sensor is narrowband. Trims only mean something in closed loop (FuelSys = 2). In enrichment, use the external wideband.
+- Lambda in the logs cannot go below 0.741 (0.5 V, the first calibration point). Treat 0.741 as "0.741 or richer". Log LAMBDA_V too, so it can be recalculated.
+- Logged timing is the final value and may include knock or temperature corrections.
+
+### Sampling
+- Section 1 predates the faster polling. Logs now run at about 4 Hz, roughly 50 ms per K-line read.
+- The values in a row are read one after another, so they do not line up during fast changes. Build tables from steady sections and use the median of each cell.
+- Slow parameters (including FuelSys and trims) are read every 10th pass, about every 2 s.
+
+### Next step for airflow (not started)
+Read BMW's own diagnostic data over K-line (sections 2 and 3), which may include air mass or injection time. This is unconfirmed. Measuring injector pulse width directly is the alternative.
