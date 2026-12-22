@@ -88,8 +88,9 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | 0x13 | 4-5 | Pressure before the throttle (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
 | 0x17 | 0-1 | Short term fuel trim (signed) | 0.001525902 | 0 | % | ISTA |
 
-- **ISTA** = matches the value ISTA showed. Block 0x14 was checked with the engine revved (about 600
-  replies). The others have only been checked near idle.
+- **ISTA** = matches the value ISTA showed. Block 0x14, air mass, injection time and
+  engine speed were checked with the engine revved, up to 3070 rpm. The others have only been
+  checked near idle.
 - **order** = ISTA did not show it. Placed by the order in the EDIABAS file, which fits the payload
   length exactly.
 - A negative knock correction means less advance. It reached -7.47 deg during throttle blips.
@@ -98,7 +99,6 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 - There is no air mass meter, so air mass is the ECU's own calculation.
 
 ### Next steps
-1. Check blocks 0x13, 0x16, 0x18 and 0x19 with the engine revved.
-2. Run the BMW test on the logger, for the read speed.
-3. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+1. Run the BMW test on the logger, for the read speed.
+2. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
