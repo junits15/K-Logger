@@ -77,16 +77,16 @@ back afterwards, so what you see is what the ECU still holds.
 ### BMW test mode
 
 Finds out what the engine ECU answers over BMW's own diagnostic protocol. It only sends
-identification and read requests, so it changes nothing in the ECU. It has not been tried on a car
-yet.
+identification and read requests, so it changes nothing in the ECU. The logger has not run
+it on a car yet, but the requests match those BMW's ISTA software uses on an R53.
 
 Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by itself. It waits about
-6 seconds for the ECU to end its OBD session, asks for the ECU's identification in two message
-formats, then reads each known data block. The raw messages are saved to `BMW_0.TXT`, `BMW_1.TXT`
+6 seconds for the ECU to end its OBD session, asks for the ECU's identification, reads each known
+data block, then measures how fast the main ones can be read. The raw messages are saved to `BMW_0.TXT`, `BMW_1.TXT`
 and so on, and printed on the serial monitor. **RUN AGAIN** makes another file, for example with
 the engine running.
 
-"NO ANSWER" means the ECU did not reply in either format.
+"NO ANSWER" means the ECU did not reply. Check that the ignition is on.
 
 ### Status LED
 

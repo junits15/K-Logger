@@ -190,8 +190,7 @@ struct BmwTestState {
   BmwState state;
   uint8_t step; // requests finished, out of steps
   uint8_t steps;
-  bool kwp;       // the ECU answered in this format
-  bool ds2;
+  bool answered;  // the ECU replied to the identification request
   uint8_t blocks; // data blocks the ECU sent
   bool badEcho;   // a request was not heard back on the wire
   bool saved;
@@ -879,22 +878,19 @@ bool saveBmwReport(const String &report) {
   return ok;
 }
 
-// Asks the ECU to identify itself in both message formats, then reads every known data block in
-// the format that has them, and saves the raw messages. Stops early if the user leaves the mode.
+// Asks the ECU to identify itself, reads every known data block, then measures how fast the most
+// wanted blocks can be read. Saves the raw messages. Stops early if the user leaves the mode.
 void runBmwTest() {
   static BmwExchange x; // too big for the task stack
   StreamString report;
   BmwTestState t = {};
   t.state = BmwState::Running;
-  t.steps = 2 + BMW_BLOCK_COUNT;
+  t.steps = 1 + BMW_BLOCK_COUNT + sizeof(BMW_SPEED_GAPS_MS);
   auto publish = [&] { updateShared([&](SharedState &s) { s.bmw = t; }); };
-  auto request = [&](const char *name, BmwFormat format, const uint8_t *payload, uint8_t len) {
-    bmwExchange(Serial1, format, payload, len, x);
-    t.badEcho |= x.result == BmwResult::BadEcho;
+  auto left = [] { return appMode != AppMode::BmwTest; };
+  auto print = [&](const char *name) {
     bmwPrintExchange(report, name, x);
     bmwPrintExchange(Serial, name, x);
-    // A refusal still proves the ECU understands the format.
-    return x.result == BmwResult::Ok || x.result == BmwResult::Refused;
   };
 
   publish();
@@ -905,40 +901,56 @@ void runBmwTest() {
     return;
   }
 
-  const uint8_t kwpIdent[] = {KWP_READ_IDENT, 0x80};
-  for (uint8_t i = 0; i < BMW_IDENT_ATTEMPTS && !t.kwp && appMode == AppMode::BmwTest; i++) {
-    t.kwp = request("KWP2000* ident", BmwFormat::Kwp, kwpIdent, sizeof(kwpIdent));
-  }
-  t.step++;
-  publish();
-  const uint8_t ds2Ident[] = {0x00};
-  for (uint8_t i = 0; i < BMW_IDENT_ATTEMPTS && !t.ds2 && appMode == AppMode::BmwTest; i++) {
-    t.ds2 = request("DS2 ident", BmwFormat::Ds2, ds2Ident, sizeof(ds2Ident));
+  const uint8_t ident[] = {KWP_READ_IDENT, 0x80};
+  for (uint8_t i = 0; i < BMW_IDENT_ATTEMPTS && !t.answered && !left(); i++) {
+    bmwExchange(Serial1, ident, sizeof(ident), BMW_REQUEST_GAP_MS, x);
+    print("Ident");
+    t.badEcho |= x.result == BmwResult::BadEcho;
+    t.answered = x.result == BmwResult::Ok || x.result == BmwResult::Refused;
   }
   t.step++;
   publish();
   updateShared([&](SharedState &s) {
-    s.link = t.kwp || t.ds2 ? LinkState::Ok : LinkState::Failed;
+    s.link = t.answered ? LinkState::Ok : LinkState::Failed;
   });
 
-  for (uint8_t i = 0; t.kwp && i < BMW_BLOCK_COUNT; i++) {
-    if (appMode != AppMode::BmwTest) {
-      return;
-    }
+  for (uint8_t i = 0; t.answered && i < BMW_BLOCK_COUNT && !left(); i++) {
     char name[64];
     snprintf(name, sizeof(name), "Block %02X %s", BMW_BLOCKS[i].id, BMW_BLOCKS[i].name);
     const uint8_t read[] = {KWP_READ_BLOCK, BMW_BLOCKS[i].id};
-    request(name, BmwFormat::Kwp, read, sizeof(read));
+    bmwExchange(Serial1, read, sizeof(read), BMW_REQUEST_GAP_MS, x);
+    print(name);
     t.blocks += x.result == BmwResult::Ok;
     t.step++;
     publish();
   }
-  if (appMode != AppMode::BmwTest) {
+
+  // Skipped if no block could be read: every request would only time out.
+  for (uint8_t i = 0; t.blocks && i < sizeof(BMW_SPEED_GAPS_MS) && !left(); i++) {
+    uint16_t good = 0, asked = 0;
+    const uint32_t start = millis();
+    for (uint8_t round = 0; round < BMW_SPEED_ROUNDS && !left(); round++) {
+      for (uint8_t id : BMW_SPEED_BLOCKS) {
+        const uint8_t read[] = {KWP_READ_BLOCK, id};
+        bmwExchange(Serial1, read, sizeof(read), BMW_SPEED_GAPS_MS[i], x);
+        asked++;
+        good += x.result == BmwResult::Ok;
+      }
+    }
+    char line[96];
+    snprintf(line, sizeof(line), "Speed, %u ms gap: %u of %u reads OK in %lu ms",
+             BMW_SPEED_GAPS_MS[i], good, asked, (unsigned long)(millis() - start));
+    report.println(line);
+    Serial.println(line);
+    t.step++;
+    publish();
+  }
+  if (left()) {
     return;
   }
 
-  report.printf("\nKWP2000*: %s, DS2: %s, blocks read: %u of %u\n", t.kwp ? "yes" : "no",
-                t.ds2 ? "yes" : "no", t.blocks, BMW_BLOCK_COUNT);
+  report.printf("\nECU answered: %s, blocks read: %u of %u\n", t.answered ? "yes" : "no", t.blocks,
+                BMW_BLOCK_COUNT);
   bool saved = saveBmwReport(report);
   updateShared([&](SharedState &s) {
     s.bmw.saved = saved;
@@ -1504,13 +1516,12 @@ void drawBmwBody(const SharedState &s) {
     return;
   }
 
-  if (!t.kwp && !t.ds2) {
+  if (!t.answered) {
     drawCodesMessage("NO ANSWER", C_BAD,
                      t.badEcho ? "K-line fault: check the wiring" : "Is the ignition on?");
   } else {
     snprintf(text, sizeof(text), "%u of %u data blocks read", t.blocks, BMW_BLOCK_COUNT);
-    drawCodesMessage(t.kwp && t.ds2 ? "KWP + DS2" : (t.kwp ? "KWP2000 OK" : "DS2 OK"), C_GOOD,
-                     t.kwp ? text : "Blocks need KWP2000");
+    drawCodesMessage("ECU ANSWERED", C_GOOD, text);
   }
   lcd.setTextColor(t.saved ? C_TEXT : C_BAD);
   snprintf(text, sizeof(text), "Saved to %s", t.fileName);

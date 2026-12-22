@@ -50,41 +50,54 @@ Read from the ECU by the logger (`PIDS.TXT`). Mask 0x00 = `BE3EB811`, mask 0x20 
 ### Next step for airflow (not started)
 Read BMW's own diagnostic data over K-line (sections 2 and 3), which may include air mass or injection time. This is unconfirmed. Measuring injector pulse width directly is the alternative.
 
-## 5. BMW protocol findings (2026-12-22, from the web, not yet tested on the car)
+## 5. BMW protocol findings (2026-12-22)
 
-Supersedes the guesses in section 2. INPA is not needed for the data list or the scaling.
+Supersedes the guesses in section 2. Taken from a trace of ISTA talking to this car at idle, plus the
+[EDIABAS file for EMS2K](https://emdzej.github.io/ediabasx-docs-sgbd/sgbd/EMS2K), which lists the
+values and their scaling. The trace is in the project files, not here, because it may hold the VIN.
 
 ### Connection
-- The engine ECU is probably a Siemens EMS2000. Two sources put it on OBD pin 7, the pin already used,
-  with the cluster and body modules on pin 8: [EMS2K-R50](https://github.com/jonathan-gtd/EMS2K-R50)
-  (written for the R50) and [r53obd](https://r53obd.com/).
-- The EMS2K-R50 project uses 9600 baud, even parity, and calls the protocol DS2.
-- The [EDIABAS file for EMS2K](https://emdzej.github.io/ediabasx-docs-sgbd/sgbd/EMS2K) describes
-  numbered data blocks (LIDs) and diagnostic sessions, which are KWP2000 ideas, and its first data
-  byte is byte 6. That fits KWP2000* framing (`B8 12 F1 <len> ...`) with service 0x21. This is an
-  inference, so the BMW test mode tries both formats.
+- Siemens EMS2000 on OBD pin 7, the pin already used. The cluster and body modules are reported to be
+  on pin 8 ([source](https://github.com/jonathan-gtd/EMS2K-R50), written for the R50).
+- 9600 baud. Parity is not in the trace; even is what EDIABAS uses for this connection type.
+- Request `B8 13 F7 <len> <data> <xor>`, reply `B8 F7 13 <len> <data> <xor>` (KWP2000* framing).
+- The ECU is address 0x13 and the tester 0xF7. ISTA got no answer from 0x12, or using tester 0xF1.
+- No wake-up or session start is needed: ISTA goes straight to `1A 80` (identification).
+- `21 <block>` reads a data block. The reply data starts with `61 <block>`, then the payload.
 
-### Data blocks of interest
-Scaling is from the same file: value = raw x factor + offset. The byte positions of these values are
-not given there. They have to be worked out from real replies.
+### Data blocks
+Value = raw x factor + offset. Bytes count from the start of the payload, high byte first.
 
-| Block | Value | Factor | Offset | Unit |
-| --- | --- | --- | --- | --- |
-| 0x14 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V |
-| 0x14 | Knock ignition correction (IGA_CYL_KNK0) | 0.001459144 | 0 | deg crank |
-| 0x14 | Knock window energy, noise level (KNK_EGY_0, KNKS_0) | 1 | 0 | - |
-| 0x14 | Ignition angle per cylinder (IGA_IGC_0 to 3) | -0.375 | 72 | deg crank |
-| 0x16 | Mass airflow (MAF_KGH) | 0.25 | 0 | kg/h |
-| 0x19 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms |
-| 0x19 | Pre-injection time (TIPR) | 0.016 | 0 | ms |
-| 0x18 | Engine speed (N) | 1 | 0 | rpm |
-| 0x13 | Manifold pressure (MAP, MAP_UP) | 0.036621653 | 0 | hPa |
-| 0x13 | Coolant and intake temperature (TCO, TIA) | 0.75 | -48 | deg C |
+| Block | Bytes | Value | Factor | Offset | Unit | Basis |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0x16 | 0-1 | Air mass (MAF_KGH) | 0.25 | 0 | kg/h | ISTA |
+| 0x19 | 4-5 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms | ISTA |
+| 0x14 | 0-1 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V | order |
+| 0x14 | 2-3 | Knock ignition correction (IGA_CYL_KNK0) | 0.001459144 | 0 | deg | order |
+| 0x14 | 4, 5 | Knock window start, length | 1 | 0 | deg | order |
+| 0x14 | 6-7 | Knock window energy (KNK_EGY_0) | 1 | 0 | - | order |
+| 0x14 | 8 | Knock noise level (KNKS_0) | 1 | 0 | - | order |
+| 0x14 | 9-12 | Ignition angle, cylinders 1, 2, 3, 4 | -0.375 | 72 | deg | ISTA |
+| 0x14 | 13 | Ignition angle set point (IGA_SP) | 0.375 | -23.625 | deg | order |
+| 0x18 | 0 | Battery voltage | 0.11294118 | 0 | V | order |
+| 0x18 | 1 | Vehicle speed | 1 | 0 | km/h | order |
+| 0x18 | 2-3 | Engine speed | 1 | 0 | rpm | order |
+| 0x18 | 9 | Calculated load | 0.39215686 | 0 | % | ISTA |
+| 0x13 | 0, 1 | Coolant, intake air temperature | 0.75 | -48 | deg C | ISTA |
+| 0x13 | 2-3 | Manifold pressure (MAP) | 0.036621653 | 0 | hPa | ISTA |
+| 0x13 | 4-5 | Pressure before the throttle (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
+| 0x17 | 0-1 | Short term fuel trim (signed) | 0.001525902 | 0 | % | ISTA |
 
-- The engine has no air mass meter, so MAF_KGH is the ECU's own calculation.
-- RPM, MAP and temperatures are also standard PIDs, so they can be used to check the decoding.
+- **ISTA** = matches the value ISTA showed. In idle data the four ignition angles were always equal,
+  so the cylinder order is from the file.
+- **order** = ISTA did not show it. Placed by the order in the EDIABAS file, which fits the payload
+  length exactly. The ignition set point agrees with the ignition angle in all 13 samples, and engine
+  speed reads about 760 rpm at idle. The knock bytes are the least certain: the correction was always
+  0 at idle, so its position and sign are unproven.
+- There is no air mass meter, so air mass is the ECU's own calculation.
 
 ### Next steps
-1. Run the BMW test with the ignition on, then at idle, and work out the byte positions.
-2. Log the blocks. The same file lists a 62.5k baud session, but only for programming. Do not use it
-   for logging until it is understood.
+1. Capture revs and load, to settle knock and check engine speed.
+2. Run the BMW test on the logger, for the read speed.
+3. Log these blocks. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+   it for logging until it is understood.

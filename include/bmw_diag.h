@@ -3,35 +3,31 @@
 #include <Arduino.h>
 #include <string.h>
 
-// Raw requests in BMW's own diagnostic protocols, for finding out what the engine ECU answers.
+// Raw requests in BMW's own diagnostic protocol (KWP2000*), for reading the engine ECU's data.
 // Read-only: the only requests here are identification and "read data" services.
 //
-// Two message formats are tried, both at 9600 baud, even parity, with an XOR checksum:
-//   KWP2000*: B8 <to> <from> <data length> <data...> <checksum>
-//   DS2:      <ECU> <total length> <data...> <checksum>
+// 9600 baud, even parity, no wake-up needed. Message format, with an XOR checksum:
+//   B8 <to> <from> <data length> <data...> <checksum>
 //
-// Nothing here has been confirmed on an R53 yet. The block list comes from the EDIABAS file for
-// this ECU family (EMS2K); see NOTES_bmw_kline.md.
+// The format and addresses are what BMW's ISTA uses on a 2006 R53. The block list comes
+// from the EDIABAS file for this ECU family (EMS2K); see NOTES_bmw_kline.md.
 
 constexpr uint32_t BMW_BAUD = 9600;
-constexpr uint8_t BMW_ECU_ENGINE = 0x12;
-constexpr uint8_t BMW_TESTER = 0xF1;
+constexpr uint8_t BMW_ECU_ENGINE = 0x13; // 0x12, usual on other BMWs, gets no answer
+constexpr uint8_t BMW_TESTER = 0xF7;     // nor does 0xF1, the usual tester address
 constexpr uint8_t BMW_KWP_FORMAT = 0xB8;
 
 constexpr uint8_t KWP_READ_IDENT = 0x1A;    // with 0x80: ECU identification
 constexpr uint8_t KWP_READ_BLOCK = 0x21;    // readDataByLocalIdentifier
 constexpr uint8_t KWP_NEGATIVE = 0x7F;
 constexpr uint8_t KWP_PENDING = 0x78;       // "still working on it, wait for another reply"
-constexpr uint8_t DS2_OK = 0xA0;
 
-constexpr uint32_t BMW_REPLY_TIMEOUT_MS = 600; // to the first byte
+constexpr uint32_t BMW_REPLY_TIMEOUT_MS = 1000; // to the first byte
 constexpr uint32_t BMW_BYTE_GAP_MS = 50;       // longest silence inside a reply
 constexpr uint32_t BMW_REQUEST_GAP_MS = 60;    // quiet time before the next request
 constexpr uint8_t BMW_IDENT_ATTEMPTS = 3;
 constexpr uint8_t BMW_MAX_PENDING = 10;
 constexpr size_t BMW_MSG_MAX = 260; // 4 header bytes + 255 data + checksum
-
-enum class BmwFormat : uint8_t { Kwp, Ds2 };
 
 struct BmwBlock {
   uint8_t id;
@@ -72,6 +68,11 @@ constexpr BmwBlock BMW_BLOCKS[] = {
 };
 constexpr uint8_t BMW_BLOCK_COUNT = sizeof(BMW_BLOCKS) / sizeof(BMW_BLOCKS[0]);
 
+// Speed test: the blocks a fast log needs, read over and over with ever shorter gaps.
+constexpr uint8_t BMW_SPEED_BLOCKS[] = {0x14, 0x16, 0x18, 0x19};
+constexpr uint8_t BMW_SPEED_GAPS_MS[] = {20, 5, 0};
+constexpr uint8_t BMW_SPEED_ROUNDS = 10;
+
 inline uint8_t bmwChecksum(const uint8_t *b, size_t n) {
   uint8_t x = 0;
   while (n--) {
@@ -81,42 +82,24 @@ inline uint8_t bmwChecksum(const uint8_t *b, size_t n) {
 }
 
 // Builds a complete request in msg (at least payloadLen + 5 bytes). Returns its length.
-inline size_t bmwBuildRequest(BmwFormat format, const uint8_t *payload, uint8_t payloadLen,
-                              uint8_t *msg) {
-  size_t n = 0;
-  if (format == BmwFormat::Kwp) {
-    msg[n++] = BMW_KWP_FORMAT;
-    msg[n++] = BMW_ECU_ENGINE;
-    msg[n++] = BMW_TESTER;
-    msg[n++] = payloadLen;
-  } else {
-    msg[n++] = BMW_ECU_ENGINE;
-    msg[n++] = payloadLen + 3; // counts the address, this byte and the checksum
-  }
-  memcpy(msg + n, payload, payloadLen);
-  n += payloadLen;
+inline size_t bmwBuildRequest(const uint8_t *payload, uint8_t payloadLen, uint8_t *msg) {
+  msg[0] = BMW_KWP_FORMAT;
+  msg[1] = BMW_ECU_ENGINE;
+  msg[2] = BMW_TESTER;
+  msg[3] = payloadLen;
+  memcpy(msg + 4, payload, payloadLen);
+  const size_t n = 4 + payloadLen;
   msg[n] = bmwChecksum(msg, n);
   return n + 1;
 }
 
 // Total length of the reply starting at b, or 0 if n bytes are too few to tell.
-inline size_t bmwReplyLength(BmwFormat format, const uint8_t *b, size_t n) {
-  if (format == BmwFormat::Kwp) {
-    return n < 4 ? 0 : b[3] + 5;
-  }
-  return n < 2 ? 0 : b[1];
-}
+inline size_t bmwReplyLength(const uint8_t *b, size_t n) { return n < 4 ? 0 : b[3] + 5; }
 
 // True if the n bytes at b are one undamaged reply from the engine ECU.
-inline bool bmwReplyValid(BmwFormat format, const uint8_t *b, size_t n) {
-  const size_t shortest = format == BmwFormat::Kwp ? 6 : 4;
-  if (n < shortest || bmwReplyLength(format, b, n) != n || bmwChecksum(b, n) != 0) {
-    return false;
-  }
-  if (format == BmwFormat::Kwp) {
-    return b[0] == BMW_KWP_FORMAT && b[1] == BMW_TESTER && b[2] == BMW_ECU_ENGINE;
-  }
-  return b[0] == BMW_ECU_ENGINE;
+inline bool bmwReplyValid(const uint8_t *b, size_t n) {
+  return n >= 6 && bmwReplyLength(b, n) == n && bmwChecksum(b, n) == 0 &&
+         b[0] == BMW_KWP_FORMAT && b[1] == BMW_TESTER && b[2] == BMW_ECU_ENGINE;
 }
 
 enum class BmwResult : uint8_t {
@@ -138,11 +121,7 @@ inline const char *bmwResultName(BmwResult r) {
 }
 
 // What a valid reply means for the given request payload.
-inline BmwResult bmwClassify(BmwFormat format, const uint8_t *b, const uint8_t *payload,
-                             uint8_t payloadLen) {
-  if (format == BmwFormat::Ds2) {
-    return b[2] == DS2_OK ? BmwResult::Ok : BmwResult::Refused;
-  }
+inline BmwResult bmwClassify(const uint8_t *b, const uint8_t *payload, uint8_t payloadLen) {
   if (b[4] == KWP_NEGATIVE) {
     return BmwResult::Refused;
   }
@@ -152,8 +131,8 @@ inline BmwResult bmwClassify(BmwFormat format, const uint8_t *b, const uint8_t *
   return matches ? BmwResult::Ok : BmwResult::Damaged;
 }
 
-inline bool bmwIsPending(BmwFormat format, const uint8_t *b, size_t n) {
-  return format == BmwFormat::Kwp && n == 8 && b[4] == KWP_NEGATIVE && b[6] == KWP_PENDING;
+inline bool bmwIsPending(const uint8_t *b, size_t n) {
+  return n == 8 && b[4] == KWP_NEGATIVE && b[6] == KWP_PENDING;
 }
 
 struct BmwExchange {
@@ -165,14 +144,16 @@ struct BmwExchange {
   uint32_t ms; // from the first request byte to the last reply byte
 };
 
-// Sends one request and waits for its reply. payloadLen is at most 11.
-inline void bmwExchange(Stream &port, BmwFormat format, const uint8_t *payload,
-                        uint8_t payloadLen, BmwExchange &x) {
-  x.txLen = bmwBuildRequest(format, payload, payloadLen, x.tx);
+// Sends one request after gapMs of quiet and waits for its reply. payloadLen is at most 11.
+inline void bmwExchange(Stream &port, const uint8_t *payload, uint8_t payloadLen,
+                        uint32_t gapMs, BmwExchange &x) {
+  x.txLen = bmwBuildRequest(payload, payloadLen, x.tx);
   x.rxLen = 0;
   x.ms = 0;
 
-  delay(BMW_REQUEST_GAP_MS);
+  if (gapMs) {
+    delay(gapMs);
+  }
   while (port.available()) { // leftovers from an earlier late reply
     port.read();
   }
@@ -194,7 +175,7 @@ inline void bmwExchange(Stream &port, BmwFormat format, const uint8_t *payload,
     while (x.rxLen < sizeof(x.rx) && port.readBytes(x.rx + x.rxLen, 1) == 1) {
       x.rxLen++;
       port.setTimeout(BMW_BYTE_GAP_MS);
-      want = bmwReplyLength(format, x.rx, x.rxLen);
+      want = bmwReplyLength(x.rx, x.rxLen);
       if (want && x.rxLen >= want) {
         break;
       }
@@ -204,12 +185,12 @@ inline void bmwExchange(Stream &port, BmwFormat format, const uint8_t *payload,
       x.result = BmwResult::Silent;
       return;
     }
-    if (!bmwReplyValid(format, x.rx, x.rxLen)) {
+    if (!bmwReplyValid(x.rx, x.rxLen)) {
       x.result = BmwResult::Damaged;
       return;
     }
-    x.result = bmwClassify(format, x.rx, payload, payloadLen);
-    if (!bmwIsPending(format, x.rx, x.rxLen)) {
+    x.result = bmwClassify(x.rx, payload, payloadLen);
+    if (!bmwIsPending(x.rx, x.rxLen)) {
       return;
     }
   }
