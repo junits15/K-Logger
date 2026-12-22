@@ -74,9 +74,9 @@ const char *const BMW_DEFAULT_PARAM_NAMES[] = {
     "ThrDeg", "Pedal", "STFT1", "ClLoop",                                         // some slow
 };
 
-// Quiet time in ms before each request. Starts short. If reads keep failing, it is lengthened
+// Quiet time in ms before each request. Starts with none, which a 2006 R53 accepts. If reads keep failing, it is lengthened
 // until the next reboot, up to the 20 ms that BMW's own software uses.
-constexpr uint8_t BMW_FAST_GAP_MS = 5;
+constexpr uint8_t BMW_FAST_GAP_MS = 0;
 constexpr uint8_t BMW_SAFE_GAP_MS = 20;
 
 // ---- K-line timing ---------------------------------------------------------
@@ -256,6 +256,7 @@ struct BmwTestState {
   uint8_t steps;
   bool answered;  // the ECU replied to the identification request
   uint8_t blocks; // data blocks the ECU sent
+  uint16_t memory; // bytes of RAM the ECU sent
   bool badEcho;   // a request was not heard back on the wire
   bool saved;
   char fileName[20];
@@ -1072,40 +1073,101 @@ bool bmwQuietWait(AppMode mode) {
   return true;
 }
 
-// Saves the report as the next free BMW_<n>.TXT. Returns whether it is safely on the card.
-bool saveBmwReport(const String &report) {
-  SdLock lock;
-  if (!snapshot().sdMounted) {
-    Serial.println("BMW test: no SD card, report not saved");
-    return false;
+// Collects the text of one test. It goes to the card in parts, because it can be too big for RAM.
+class BmwReport {
+public:
+  StreamString text;
+
+  // Moves the text so far to the next free BMW_<n>.TXT. After a failure it only drops the text.
+  void save() {
+    ok_ = ok_ && append();
+    static_cast<String &>(text) = "";
   }
-  char path[24];
-  snprintf(path, sizeof(path), "/%s%u%s", BMW_REPORT_PREFIX,
-           findNextFileNumber(BMW_REPORT_PREFIX, BMW_REPORT_SUFFIX), BMW_REPORT_SUFFIX);
-  File f = SD.open(path, FILE_WRITE);
-  bool ok = f && f.print(report) == report.length();
-  if (f) {
-    f.flush();
-    ok = ok && f.getWriteError() == 0;
-    f.close();
+  void saveIfBig() {
+    if (text.length() > 4096) {
+      save();
+    }
   }
-  Serial.printf("BMW test: %s %s\n", ok ? "saved" : "could not write", path);
-  if (ok) {
-    updateShared([&](SharedState &s) {
-      strlcpy(s.bmw.fileName, path + 1, sizeof(s.bmw.fileName));
-    });
+  bool ok() const { return ok_; }
+  const char *fileName() const { return path_[0] ? path_ + 1 : path_; }
+
+private:
+  bool append() {
+    SdLock lock;
+    if (!snapshot().sdMounted) {
+      Serial.println("BMW test: no SD card, report not saved");
+      return false;
+    }
+    if (!path_[0]) {
+      snprintf(path_, sizeof(path_), "/%s%u%s", BMW_REPORT_PREFIX,
+               findNextFileNumber(BMW_REPORT_PREFIX, BMW_REPORT_SUFFIX), BMW_REPORT_SUFFIX);
+    }
+    File f = SD.open(path_, FILE_APPEND);
+    bool ok = f && f.print(text) == text.length();
+    if (f) {
+      f.flush();
+      ok = ok && f.getWriteError() == 0;
+      f.close();
+    }
+    if (!ok) {
+      Serial.printf("BMW test: could not write %s\n", path_);
+    }
+    return ok;
   }
-  return ok;
-}
+
+  char path_[20] = "";
+  bool ok_ = true;
+};
 
 // Asks the ECU to identify itself, reads every known data block, then measures how fast the most
 // wanted blocks can be read. Saves the raw messages. Stops early if the user leaves the mode.
+// Reads the ECU's RAM into the report, a page at a time, each followed by one data block.
+// Leaves an area at the first page the ECU does not send.
+template <typename Publish, typename Left>
+void readBmwMemory(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
+  const uint8_t firstStep = t.step;
+  uint8_t pagesBefore = 0, turn = 0;
+  char name[48];
+  file.text.println("\nMemory, with a data block after each page. @ = ms since power-on");
+  for (const BmwMemoryArea &area : BMW_MEMORY_AREAS) {
+    for (uint16_t offset = 0; offset < area.size && !left(); offset += BMW_MEMORY_PAGE) {
+      const uint32_t address = area.start + offset;
+      const uint8_t read[] = {KWP_READ_MEMORY, (uint8_t)(address >> 16), (uint8_t)(address >> 8),
+                              (uint8_t)address, BMW_MEMORY_PAGE};
+      snprintf(name, sizeof(name), "%s %06lX @%lu", area.name, (unsigned long)address,
+               (unsigned long)millis());
+      bmwExchange(Serial1, read, sizeof(read), BMW_FAST_GAP_MS, x);
+      bmwPrintExchange(file.text, name, x);
+      if (x.result != BmwResult::Ok) {
+        bmwPrintExchange(Serial, name, x);
+        break;
+      }
+      t.memory += BMW_MEMORY_PAGE;
+
+      const uint8_t block[] = {KWP_READ_BLOCK,
+                               BMW_COMPARE_BLOCKS[turn++ % sizeof(BMW_COMPARE_BLOCKS)]};
+      snprintf(name, sizeof(name), "Block %02X @%lu", block[1], (unsigned long)millis());
+      bmwExchange(Serial1, block, sizeof(block), BMW_FAST_GAP_MS, x);
+      bmwPrintExchange(file.text, name, x);
+      file.saveIfBig();
+      t.step++;
+      publish();
+    }
+    pagesBefore += area.size / BMW_MEMORY_PAGE;
+    t.step = firstStep + pagesBefore; // counts the pages skipped, if any
+    publish();
+  }
+  Serial.printf("BMW test: %u bytes of memory read\n", t.memory);
+}
+
 void runBmwTest() {
   static BmwExchange x; // too big for the task stack
-  StreamString report;
+  BmwReport file;
+  StreamString &report = file.text;
   BmwTestState t = {};
   t.state = BmwState::Running;
-  t.steps = 1 + BMW_BLOCK_COUNT + sizeof(BMW_SPEED_GAPS_MS);
+  t.steps = 1 + BMW_BLOCK_COUNT + sizeof(BMW_SPEED_GAPS_MS) + sizeof(BMW_TIMING_READS) +
+            BMW_MEMORY_PAGES;
   auto publish = [&] { updateShared([&](SharedState &s) { s.bmw = t; }); };
   auto left = [] { return appMode != AppMode::BmwTest; };
   auto print = [&](const char *name) {
@@ -1165,15 +1227,34 @@ void runBmwTest() {
     t.step++;
     publish();
   }
+
+  for (uint8_t i = 0; t.blocks && i < sizeof(BMW_TIMING_READS) && !left(); i++) {
+    const uint8_t read[] = {KWP_TIMING, BMW_TIMING_READS[i]};
+    bmwExchange(Serial1, read, sizeof(read), BMW_REQUEST_GAP_MS, x);
+    print(i == 0 ? "Timing limits" : "Timing in use");
+    t.step++;
+    publish();
+  }
+
+  if (t.blocks && !left()) {
+    readBmwMemory(file, x, t, publish, left);
+  }
   if (left()) {
+    if (file.fileName()[0]) {
+      report.println("\nStopped before the end");
+      file.save();
+    }
     return;
   }
 
-  report.printf("\nECU answered: %s, blocks read: %u of %u\n", t.answered ? "yes" : "no", t.blocks,
-                BMW_BLOCK_COUNT);
-  bool saved = saveBmwReport(report);
+  report.printf("\nECU answered: %s, blocks read: %u of %u, memory read: %u bytes\n",
+                t.answered ? "yes" : "no", t.blocks, BMW_BLOCK_COUNT, t.memory);
+  file.save();
+  const bool saved = file.ok();
+  Serial.printf("BMW test: %s %s\n", saved ? "saved" : "could not save", file.fileName());
   updateShared([&](SharedState &s) {
     s.bmw.saved = saved;
+    strlcpy(s.bmw.fileName, file.fileName(), sizeof(s.bmw.fileName));
     s.bmw.state = BmwState::Done;
   });
 }
@@ -1926,6 +2007,11 @@ void drawBmwBody(const SharedState &s) {
   lcd.setTextColor(t.saved ? C_TEXT : C_BAD);
   snprintf(text, sizeof(text), "Saved to %s", t.fileName);
   lcd.drawString(t.saved ? text : "NOT SAVED: check the SD card", SCREEN_W / 2, 210);
+  if (t.answered) {
+    lcd.setTextColor(C_DIM);
+    snprintf(text, sizeof(text), "Memory read: %u bytes", t.memory);
+    lcd.drawString(text, SCREEN_W / 2, 234);
+  }
 }
 
 void drawWideButton(const char *label, uint16_t color, uint16_t textColor) {

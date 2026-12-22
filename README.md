@@ -62,13 +62,14 @@ logging mode. Switching to another mode stops and closes the current log.
 
 Works like normal logging, with its own parameter list, but reads the engine ECU over BMW's own
 protocol on the same wiring. It takes about 6 seconds to connect, because the ECU has to end its
-OBD session first. It only reads; it changes nothing in the ECU. Made for a 2006 R53, and not yet
-run on the car. The decoding matches BMW's ISTA software in every reading of a capture from that car.
+OBD session first. It only reads; it changes nothing in the ECU. Made for a 2006 R53.
+The decoding matches BMW's ISTA software in every reading of a capture from that car.
 
 The ECU sends values in blocks, so the rate depends on how many blocks are read, not how many
 values. The default list reads five blocks every pass: engine speed, manifold pressure, air mass,
-injection time, knock and ignition angles all come with them. At 9600 baud, expect about 5 rows a
-second at best. Leaving out everything that needs a block (see
+injection time, knock and ignition angles all come with them. Each block
+takes about 70 ms on the car, half of it the ECU's own waiting time, so expect about 2.7 rows a
+second. Leaving out everything that needs a block (see
 [include/bmw_params.h](include/bmw_params.h)) makes it faster.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
@@ -100,13 +101,14 @@ back afterwards, so what you see is what the ECU still holds.
 ### BMW test mode
 
 Finds out what the engine ECU answers over BMW's own diagnostic protocol. It only sends
-identification and read requests, so it changes nothing in the ECU. The logger has not run
-it on a car yet, but the requests match those BMW's ISTA software uses on an R53.
+identification and read requests, so it changes nothing in the ECU.
 
 Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by itself. It waits about
 6 seconds for the ECU to end its OBD session, asks for the ECU's identification, reads each known
-data block, then measures how fast the main ones can be read. The raw messages are saved to
-`BMW_0.TXT`, `BMW_1.TXT` and so on, and printed on the serial monitor. **RUN AGAIN** makes
+data block, then measures how fast the main ones can be read. Last, it asks for the ECU's timing
+settings and reads its RAM, to find a faster way to log. The whole test takes about 45 seconds.
+Do it parked. The raw messages are saved to `BMW_0.TXT`, `BMW_1.TXT` and so on, and all but the RAM
+are printed on the serial monitor. **RUN AGAIN** makes
 another file, for example with the engine running.
 
 "NO ANSWER" means the ECU did not reply. Check that the ignition is on.

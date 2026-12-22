@@ -98,7 +98,18 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
   real angle.
 - There is no air mass meter, so air mass is the ECU's own calculation.
 
+### First run on the car (2026-12-22, warm-up idle)
+- All 28 blocks answered, with no damaged replies. The values are plausible for idle: 741 rpm, MAP
+  40.9 kPa, air mass 9.5 kg/h, injection 1.71 ms, 9 deg on all cylinders, no knock correction.
+- 120 of 120 speed reads worked, with 20, 5 and 0 ms between requests. No gap is needed.
+- A read takes its time on the wire (1.15 ms a byte, both ways) plus about 36 ms, which is the ECU
+  waiting before it answers. With no gap, the default list (five blocks, two more on every tenth row)
+  should take about 360 ms: 2.7 rows a second.
+
 ### Next steps
-1. Run the BMW test and BMW logging on the car. Check speed (block 0x18 byte 1) while driving.
-2. Go faster if needed. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+1. Check speed (block 0x18 byte 1) while driving.
+2. Go faster. The BMW test now reads the timing settings (service 0x83, read functions only) and RAM
+   (service 0x23, IRAM 0xF600-0xFDFF, XRAM 0xE000-0xE7FF, EXRAM 0xC000-0xDFFF, all from the EDIABAS
+   file). If the ECU allows it and the values can be found there, one request could cover several.
+3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.

@@ -4,7 +4,7 @@
 #include <string.h>
 
 // Raw requests in BMW's own diagnostic protocol (KWP2000*), for reading the engine ECU's data.
-// Read-only: the only requests here are identification and "read data" services.
+// Read-only: the only requests here are identification and "read" services.
 //
 // 9600 baud, even parity, no wake-up needed. Message format, with an XOR checksum:
 //   B8 <to> <from> <data length> <data...> <checksum>
@@ -19,6 +19,8 @@ constexpr uint8_t BMW_KWP_FORMAT = 0xB8;
 
 constexpr uint8_t KWP_READ_IDENT = 0x1A;    // with 0x80: ECU identification
 constexpr uint8_t KWP_READ_BLOCK = 0x21;    // readDataByLocalIdentifier
+constexpr uint8_t KWP_READ_MEMORY = 0x23;   // with a 3-byte address and a length
+constexpr uint8_t KWP_TIMING = 0x83;        // only with the two read functions below
 constexpr uint8_t KWP_NEGATIVE = 0x7F;
 constexpr uint8_t KWP_PENDING = 0x78;       // "still working on it, wait for another reply"
 
@@ -73,6 +75,26 @@ constexpr uint8_t BMW_SPEED_BLOCKS[] = {0x14, 0x16, 0x18, 0x19};
 constexpr uint8_t BMW_SPEED_GAPS_MS[] = {20, 5, 0};
 constexpr uint8_t BMW_SPEED_ROUNDS = 10;
 
+// The two functions of KWP_TIMING that only read. 0x01 and 0x03 change the timing: do not send them.
+constexpr uint8_t BMW_TIMING_READS[] = {0x00, 0x02}; // possible limits, values in use
+
+// Memory test: reads the ECU's RAM, to find where it keeps the values that the blocks report.
+// The ranges are the RAM areas the EDIABAS file lists. After each page one block is read, so that
+// the memory can be compared with values from about the same moment.
+struct BmwMemoryArea {
+  uint32_t start;
+  uint16_t size; // a multiple of BMW_MEMORY_PAGE
+  const char *name;
+};
+constexpr BmwMemoryArea BMW_MEMORY_AREAS[] = {
+    {0xF600, 0x0800, "IRAM"},
+    {0xE000, 0x0800, "XRAM"},
+    {0xC000, 0x2000, "EXRAM"},
+};
+constexpr uint8_t BMW_MEMORY_PAGE = 128;
+constexpr uint8_t BMW_MEMORY_PAGES = (0x0800 + 0x0800 + 0x2000) / BMW_MEMORY_PAGE;
+constexpr uint8_t BMW_COMPARE_BLOCKS[] = {0x18, 0x13, 0x16, 0x19, 0x14};
+
 inline uint8_t bmwChecksum(const uint8_t *b, size_t n) {
   uint8_t x = 0;
   while (n--) {
@@ -124,6 +146,11 @@ inline const char *bmwResultName(BmwResult r) {
 inline BmwResult bmwClassify(const uint8_t *b, const uint8_t *payload, uint8_t payloadLen) {
   if (b[4] == KWP_NEGATIVE) {
     return BmwResult::Refused;
+  }
+  if (payload[0] == KWP_READ_MEMORY) { // the reply holds only the service and the bytes read
+    return b[4] == KWP_READ_MEMORY + 0x40 && b[3] == payload[payloadLen - 1] + 1
+               ? BmwResult::Ok
+               : BmwResult::Damaged;
   }
   // A good reply repeats the service (plus 0x40) and the identifier.
   bool matches = b[4] == (uint8_t)(payload[0] + 0x40) &&
