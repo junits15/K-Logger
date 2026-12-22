@@ -84,7 +84,8 @@ does not need the car either, only power for the board.
 2. Scan the code on the screen with the phone's camera to join the logger's Wi-Fi. The name and
    password are also shown, to type in by hand.
 3. The screen then shows a second code. Scan it to open the page, or type the address shown.
-4. Tap a file to download it. The newest log is at the top.
+4. Tap a file to download it, or **Download all** to get every file in one ZIP. The newest log is
+   at the top.
 5. Tap **DONE**. This turns Wi-Fi off and reconnects to the car.
 
 The phone may say that this network has no internet. Stay connected until the files are saved.
