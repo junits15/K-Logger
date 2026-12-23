@@ -17,7 +17,7 @@
 #include <initializer_list>
 
 #include "bmw_diag.h"
-#include "bmw_list.h"
+#include "bmw_groups.h"
 #include "bmw_params.h"
 #include "board.h"
 #include "dtc.h"
@@ -63,18 +63,21 @@ const char *const DEFAULT_PARAM_NAMES[] = {
 
 // ---- BMW logging ------------------------------------------------------------
 //
-// The same idea for BMW LOGGING mode, using the names in include/bmw_params.h. Values with a known
-// memory address come together in one list, every pass, whether they are named here or not (see
-// include/bmw_list.h). The others need a data block, one request each:
-// - a block with a fast value is read on every BMW_FAST_BLOCK_EVERY-th pass, and
-// - the other blocks take turns, one on every BMW_SLOW_BLOCK_EVERY-th pass.
-// If the ECU does not accept the list, blocks are read as in normal logging: those with a fast
-// value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
+// The same idea for BMW LOGGING mode, using the names in include/bmw_params.h. Several values come
+// with each request (see include/bmw_groups.h), so what costs time is the number of requests:
+// - FAST values are read on every pass.
+// - TURN values are fast too, but their requests take turns, one on every pass.
+// - All other values take turns on every BMW_SLOW_EVERY-th pass.
+// A value that comes with a more wanted one is read as often as that one.
+// If grouping does not work with this ECU, data blocks are read as in normal logging: those with a
+// fast value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
 const char *const BMW_FAST_PARAM_NAMES[] = {"RPM",      "MAP",      "AirMass", "InjTime",
                                             "KnockCor", "KnockLvl", "KnockV",  "Ign1"};
-constexpr uint8_t BMW_FAST_BLOCK_EVERY = 2;
-constexpr uint8_t BMW_SLOW_BLOCK_EVERY = 10;
-constexpr uint8_t BMW_LIST_MAX_RESTARTS = 5; // then only blocks, until the link is set up again
+const char *const BMW_TURN_PARAM_NAMES[] = {"KnockCor", "KnockLvl", "KnkLvl2", "KnkLvl3", "KnkLvl4",
+                                            "KnockV",   "KnockEn",  "KnkEn2",  "KnkEn3",  "KnkEn4",
+                                            "Ign",      "Ign1"};
+constexpr uint8_t BMW_SLOW_EVERY = 5;
+constexpr uint8_t BMW_MAX_RESTARTS = 5; // of grouping, then only blocks until the next connection
 
 // Used until the [BMW] section of KCONFIG.TXT lists something else.
 const char *const BMW_DEFAULT_PARAM_NAMES[] = {
@@ -852,34 +855,63 @@ struct PassResult {
   uint8_t good;      // ... and answered correctly
 };
 
-BmwList bmwList;
-std::atomic<bool> bmwListStale{false}; // the choice of parameters changed
+BmwGroups bmwGroups;
+std::atomic<bool> bmwGroupsStale{false}; // the choice of parameters changed
 
-// With the list in use: the data block to read on this pass, or 0 for none.
-uint8_t bmwBlockDue(const ParamList &list, uint32_t passIndex) {
-  const bool fast = passIndex % BMW_FAST_BLOCK_EVERY == 0;
-  if (!fast && passIndex % BMW_SLOW_BLOCK_EVERY != 1) {
-    return 0;
+BmwTier bmwTierOf(const PidCatalogEntry *entry) {
+  for (const char *name : BMW_TURN_PARAM_NAMES) {
+    if (strcasecmp(entry->name, name) == 0) {
+      return BMW_OFTEN;
+    }
   }
-  uint8_t blocks[MAX_LOG_PARAMS];
-  uint8_t count = 0;
+  return isFastParam(bmwParams, entry) ? BMW_EVERY_PASS : BMW_SELDOM;
+}
+
+// How often a data block is wanted for values that no group supplies.
+BmwTier bmwBlockTier(const ParamList &list, uint8_t block) {
+  BmwTier tier = BMW_NOT_LOGGED;
   for (uint8_t i = 0; i < list.count; i++) {
-    const uint8_t block = list.pids[i]->block;
-    if (!block || block == BMW_OWN_BLOCK || bmwList.has(list.pids[i]) ||
-        memchr(blocks, block, count)) {
+    if (list.pids[i]->block == block && bmwGroups.groupOf(list.pids[i]) == BmwGroups::NONE) {
+      tier = min(tier, bmwTierOf(list.pids[i]));
+    }
+  }
+  return tier;
+}
+
+// The one extra request of a pass: a group or a data block, or neither.
+struct BmwTurn {
+  uint8_t group = BmwGroups::NONE;
+  uint8_t block = 0;
+};
+
+BmwTurn bmwNextTurn(const ParamList &list, uint32_t passIndex) {
+  static uint8_t turns[BMW_NOT_LOGGED] = {};
+  for (BmwTier tier : {BMW_SELDOM, BMW_OFTEN}) {
+    if (tier == BMW_SELDOM && passIndex % BMW_SLOW_EVERY != 0) {
       continue;
     }
-    bool isFast = false;
-    for (uint8_t j = 0; j < list.count && !isFast; j++) {
-      isFast = list.pids[j]->block == block && !bmwList.has(list.pids[j]) &&
-               isFastParam(list, list.pids[j]);
+    BmwTurn due[BMW_GROUPS_MAX + MAX_LOG_PARAMS];
+    uint8_t count = 0;
+    for (uint8_t g = 0; g < bmwGroups.groupCount(); g++) {
+      if (bmwGroups.tier(g) == tier) {
+        due[count++].group = g;
+      }
     }
-    if (isFast == fast) {
-      blocks[count++] = block;
+    for (uint8_t i = 0; i < list.count; i++) {
+      const uint8_t block = list.pids[i]->block;
+      bool listed = !block || block == BMW_OWN_BLOCK;
+      for (uint8_t j = 0; j < count && !listed; j++) {
+        listed = due[j].block == block;
+      }
+      if (!listed && bmwBlockTier(list, block) == tier) {
+        due[count++].block = block;
+      }
+    }
+    if (count) {
+      return due[turns[tier]++ % count];
     }
   }
-  return count ? blocks[passIndex / (fast ? BMW_FAST_BLOCK_EVERY : BMW_SLOW_BLOCK_EVERY) % count]
-               : 0;
+  return {};
 }
 
 // Reads every parameter due on this pass and logs one row.
@@ -895,16 +927,21 @@ PassResult pollOnce(uint32_t passIndex) {
   uint32_t lambdaMilliVolts = 0;
   bool lambdaRead = false;
 
-  const bool useList = runMode == AppMode::BmwLog && bmwList.active();
-  const uint8_t blockDue = useList ? bmwBlockDue(list, passIndex) : 0;
-  if (useList) {
-    static BmwExchange x; // too big for the task stack
-    result.attempted++;
-    result.good += bmwList.read(Serial1, x, bmwGapMs, BMW_LOG_TIMEOUT_MS);
+  const bool useGroups = runMode == AppMode::BmwLog && bmwGroups.active();
+  const BmwTurn turn = useGroups ? bmwNextTurn(list, passIndex) : BmwTurn();
+  bool groupRead[BMW_GROUPS_MAX] = {};
+  for (uint8_t g = 0; useGroups && g < bmwGroups.groupCount(); g++) {
+    if (bmwGroups.tier(g) == BMW_EVERY_PASS || g == turn.group) {
+      static BmwExchange x; // too big for the task stack
+      groupRead[g] = true;
+      result.attempted++;
+      result.good += bmwGroups.read(g, Serial1, x, bmwGapMs, BMW_LOG_TIMEOUT_MS);
+    }
   }
 
   for (uint8_t i = 0; i < list.count; i++) {
     const PidCatalogEntry *entry = list.pids[i];
+    const uint8_t group = useGroups ? bmwGroups.groupOf(entry) : BmwGroups::NONE;
     bool fresh = false;
 
     if (isAnalogPid(entry)) {
@@ -916,13 +953,16 @@ PassResult pollOnce(uint32_t passIndex) {
       lastValue[i] = analogValue(entry, lambdaMilliVolts);
       lastValid[i] = true;
       fresh = true;
-    } else if (useList && bmwList.has(entry)) {
-      fresh = true;
-      lastValid[i] = bmwList.value(entry, lastValue[i]);
+    } else if (group != BmwGroups::NONE) {
+      if (groupRead[group]) {
+        fresh = true;
+        lastValid[i] = bmwGroups.value(entry, lastValue[i]);
+      }
     } else if (entry->block == BMW_OWN_BLOCK) {
-      lastValid[i] = false; // only the list has it
-    } else if (useList ? entry->block == blockDue
-                       : entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
+      lastValid[i] = false; // only a group has it
+    } else if (useGroups ? entry->block == turn.block ||
+                               bmwBlockTier(list, entry->block) == BMW_EVERY_PASS
+                         : entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
       const uint8_t before = bmw.count;
       const BmwPass::Block &b = readBmwBlock(bmw, entry->block);
       if (bmw.count != before) { // count each request once, not each value
@@ -1193,29 +1233,59 @@ private:
   bool ok_ = true;
 };
 
-// Tries the value list that BMW logging uses (see include/bmw_list.h) with every value it can hold,
-// and whether the ECU also takes values from its data blocks. Only runs with the engine off.
-template <typename Left>
-void bmwListTest(BmwReport &file, BmwExchange &x, Left left) {
-  auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
-    bmwExchange(Serial1, request.begin(), request.size(), BMW_REQUEST_GAP_MS, x);
+// Looks for ways to get many values with one request, then tries the groups that BMW logging would
+// use (see include/bmw_groups.h) with every value. Only runs with the engine off.
+template <typename Publish, typename Left>
+void bmwGroupTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
+  auto send = [&](const char *name, const uint8_t *request, size_t len) {
+    bmwExchange(Serial1, request, len, BMW_REQUEST_GAP_MS, x);
     bmwPrintExchange(file.text, name, x);
-    bmwPrintExchange(Serial, name, x);
     return x.result == BmwResult::Ok;
   };
+  auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
+    return send(name, request.begin(), request.size());
+  };
+  auto step = [&] {
+    file.saveIfBig();
+    t.step++;
+    publish();
+  };
 
-  file.text.println("\nValue list test, engine off");
-  ask("Open session", {KWP_OPEN_SESSION, BMW_STANDARD_SESSION});
-  // Bytes 9 to 14 of block 16 are settings that never change, so they show how the ECU counts.
-  if (ask("List from block 16", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, 6, 0x16, 9})) {
-    ask("Read list", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
-    ask("Add from block 14", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 2, 13, 0x14, 1});
-    ask("Read list", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
-    ask("Read block 14", {KWP_READ_BLOCK, 0x14});
+  file.text.println("\nList test, engine off");
+  for (uint8_t session : {BMW_DEVELOPMENT_SESSION, BMW_STANDARD_SESSION}) {
+    ask("Open session", {KWP_OPEN_SESSION, session});
+    for (const BmwListTry &l : BMW_LIST_TRIES) {
+      if (left()) {
+        break;
+      }
+      if (l.clear) {
+        ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+      }
+      if (send(l.name, l.request, l.len)) {
+        ask("Read", {KWP_READ_BLOCK, l.request[1]});
+      }
+      step();
+    }
   }
+  for (const uint8_t(&h)[3] : BMW_ADDRESS_HINTS) {
+    if (left()) {
+      break;
+    }
+    ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+    if (ask("Memory behind a block",
+            {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, h[2], h[0], h[1]})) {
+      ask("Read", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
+    }
+    step();
+  }
+  for (uint8_t i = 0; i < BMW_HINT_MEMORY_READS && !left(); i++) {
+    const uint16_t address = BMW_HINT_MEMORY + i * 128;
+    ask("Memory", {KWP_READ_MEMORY, 0, (uint8_t)(address >> 8), (uint8_t)(address & 0xFF), 128});
+    step();
+  }
+  ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+  ask("Close session", {KWP_CLOSE_SESSION});
   if (left()) {
-    ask("Clear list", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
-    ask("Close session", {KWP_CLOSE_SESSION});
     return;
   }
 
@@ -1223,20 +1293,26 @@ void bmwListTest(BmwReport &file, BmwExchange &x, Left left) {
   for (uint8_t i = 0; i < BMW_CATALOG_SIZE; i++) {
     all[i] = &BMW_CATALOG[i];
   }
-  bmwList.plan(all, BMW_CATALOG_SIZE);
-  bmwList.start(Serial1, x);
-  bmwList.describe(file.text);
-  if (!bmwList.active()) {
-    return;
-  }
-  uint8_t good = 0;
+  bmwGroups.plan(all, BMW_CATALOG_SIZE, bmwTierOf);
+  bmwGroups.start(Serial1, x);
+  file.text.println();
+  bmwGroups.describe(file.text);
+  uint16_t good = 0, asked = 0;
   const uint32_t start = millis();
-  for (uint8_t i = 0; i < BMW_LIST_TEST_READS && bmwList.active(); i++) {
-    good += bmwList.read(Serial1, x, BMW_FAST_GAP_MS, BMW_REPLY_TIMEOUT_MS);
+  for (uint8_t i = 0; i < BMW_GROUP_TEST_PASSES && bmwGroups.active(); i++) {
+    for (uint8_t g = 0; g < bmwGroups.groupCount(); g++) {
+      if (bmwGroups.tier(g) == BMW_EVERY_PASS) {
+        asked++;
+        good += bmwGroups.read(g, Serial1, x, BMW_FAST_GAP_MS, BMW_REPLY_TIMEOUT_MS);
+      }
+    }
   }
-  file.text.printf("Speed: %u of %u list reads OK in %lu ms\n", good, BMW_LIST_TEST_READS,
-                   (unsigned long)(millis() - start));
-  bmwList.stop(Serial1, x);
+  file.text.printf("Speed, fast values only: %u of %u reads OK in %lu ms, %u passes\n", good, asked,
+                   (unsigned long)(millis() - start), BMW_GROUP_TEST_PASSES);
+  if (bmwGroups.usesLists()) {
+    bmwGroups.stop(Serial1, x);
+  }
+  t.step++;
 }
 
 // One read of the memory test, added to the report with its time.
@@ -1289,8 +1365,8 @@ void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish pub
 }
 
 // Asks the ECU to identify itself and reads every known data block. Then, with the engine off, it
-// tests the value list; with the engine running, it compares memory with the blocks. Saves the raw
-// messages. Stops early if the user leaves the mode.
+// tests ways to read faster; with the engine running, it compares memory with the blocks. Saves the
+// raw messages. Stops early if the user leaves the mode.
 void runBmwTest() {
   static BmwExchange x; // too big for the task stack
   BmwReport file;
@@ -1344,9 +1420,9 @@ void runBmwTest() {
     t.steps += BMW_MEMORY_ROUNDS;
     bmwMemoryTest(file, x, t, publish, left);
   } else if (t.blocks && !left()) {
-    t.steps++;
+    t.steps += 2 * BMW_LIST_TRY_COUNT + BMW_HINT_COUNT + BMW_HINT_MEMORY_READS + 1;
     publish();
-    bmwListTest(file, x, left);
+    bmwGroupTest(file, x, t, publish, left);
   }
   if (left()) {
     if (file.fileName()[0]) {
@@ -1396,15 +1472,15 @@ void waitWhileSendingLogs() {
   }
 }
 
-// Sets up the list for the chosen parameters. Without it, logging goes on with data blocks.
-void startBmwList(BmwExchange &x) {
+// Groups the chosen parameters. If that fails, logging goes on with data blocks.
+void startBmwGroups(BmwExchange &x) {
   {
     ParamLock lock;
-    bmwListStale = false;
-    bmwList.plan(bmwParams.pids, bmwParams.count);
+    bmwGroupsStale = false;
+    bmwGroups.plan(bmwParams.pids, bmwParams.count, bmwTierOf);
   }
-  bmwList.start(Serial1, x);
-  bmwList.describe(Serial);
+  bmwGroups.start(Serial1, x);
+  bmwGroups.describe(Serial);
 }
 
 // Logs BMW values from the engine ECU until the user picks another mode.
@@ -1429,26 +1505,26 @@ void bmwLogMode() {
       continue;
     }
     Serial.println("BMW: link ESTABLISHED");
-    startBmwList(x);
+    startBmwGroups(x);
     updateShared([](SharedState &s) { s.link = LinkState::Ok; });
 
     memset(lastValid, 0, sizeof(lastValid));
     uint8_t badPasses = 0;
     uint32_t passIndex = 0;
     RateMeter rate;
-    uint8_t listRestarts = 0;
-    bool listInUse = bmwList.active();
+    uint8_t restarts = 0;
+    bool grouped = bmwGroups.active();
     while (appMode == AppMode::BmwLog && badPasses < MAX_BAD_PASSES) {
       applyLoggingRequest();
-      const bool dropped = listInUse && !bmwList.active(); // for example if the key was turned
-      if (bmwListStale || (dropped && listRestarts < BMW_LIST_MAX_RESTARTS)) {
-        listRestarts += dropped;
-        startBmwList(x);
-      } else if (bmwList.needsRunningCheck() && !snapshot().logging) { // it would leave a gap
-        bmwList.check(Serial1, x);
-        bmwList.describe(Serial);
+      const bool dropped = grouped && !bmwGroups.active(); // for example if the key was turned
+      if (bmwGroupsStale || (dropped && restarts < BMW_MAX_RESTARTS)) {
+        restarts += dropped;
+        startBmwGroups(x);
+      } else if (bmwGroups.needsRunningCheck() && !snapshot().logging) { // it would leave a gap
+        bmwGroups.check(Serial1, x);
+        bmwGroups.describe(Serial);
       }
-      listInUse = bmwList.active();
+      grouped = bmwGroups.active();
       PassResult r = pollOnce(passIndex++);
       badPasses = r.attempted > 0 && r.good == 0 ? badPasses + 1 : 0;
       vTaskDelay(1); // lets the idle task run (watchdog)
@@ -1458,8 +1534,8 @@ void bmwLogMode() {
       handleLinkLost();
     }
   }
-  if (bmwList.active()) {
-    bmwList.stop(Serial1, x);
+  if (bmwGroups.usesLists()) {
+    bmwGroups.stop(Serial1, x);
   }
   applyLoggingRequest(); // closes a log that was open when the mode changed
 }
@@ -2078,7 +2154,7 @@ void applyPickedParams() {
   memcpy(pickList->pids, next, count * sizeof(next[0]));
   pickList->count = count;
   buildPollSchedule(*pickList);
-  bmwListStale = true;
+  bmwGroupsStale = true;
   memset(lastValid, 0, sizeof(lastValid)); // readings belong to the old positions
   updateShared([](SharedState &s) { memset(s.valid, 0, sizeof(s.valid)); });
 }

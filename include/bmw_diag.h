@@ -4,9 +4,8 @@
 #include <string.h>
 
 // Raw requests in BMW's own diagnostic protocol (KWP2000*), for reading the engine ECU's data.
-// Logging only uses identification and "read" services. BMW TEST also tries temporary settings, with
-// the engine off: a diagnostic session, a shorter wait before replies, and a list of values to send
-// together. The ECU keeps none of them after the session. Nothing here writes, clears or programs.
+// Uses identification and "read" services, plus a diagnostic session with temporary lists of values to
+// send together. The ECU keeps none of it after the session. Nothing here writes, clears or programs.
 //
 // 9600 baud, even parity, no wake-up needed. Message format, with an XOR checksum:
 //   B8 <to> <from> <data length> <data...> <checksum>
@@ -74,11 +73,70 @@ constexpr BmwBlock BMW_BLOCKS[] = {
 };
 constexpr uint8_t BMW_BLOCK_COUNT = sizeof(BMW_BLOCKS) / sizeof(BMW_BLOCKS[0]);
 
-// A data block of our own, which exists only during a session. See bmw_list.h.
+// Data blocks of our own (0xF0 and up), which exist only during a session. See bmw_groups.h.
 constexpr uint8_t BMW_OWN_BLOCK = 0xF0;
 constexpr uint8_t BMW_STANDARD_SESSION = 0x81;
+constexpr uint8_t BMW_DEVELOPMENT_SESSION = 0x86;
 enum BmwListAction : uint8_t { LIST_FROM_BLOCK = 1, LIST_FROM_MEMORY = 3, LIST_CLEAR = 4 };
-constexpr uint8_t BMW_LIST_TEST_READS = 40;
+
+// List test: ways to get several values into one list. A 2006 R53 took one value and refused a second
+// in a request of its own (code 0x50). Each list holds MAP (0xC9B8, block 13 byte 2) and the throttle
+// set point (0xCB8E, block 16 byte 6), which are not 0 with the engine off.
+// The numbers after the kind (1 or 3) are the position in the list and the length in bytes.
+struct BmwListTry {
+  const char *name;
+  bool clear; // the list before this request
+  uint8_t len;
+  uint8_t request[14];
+};
+constexpr BmwListTry BMW_LIST_TRIES[] = {
+    {"two addresses, position by count", true, 14,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 3, 2, 2, 0, 0xCB, 0x8E}},
+    {"two addresses, position by byte", true, 14,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 3, 3, 2, 0, 0xCB, 0x8E}},
+    {"two addresses, by count from 0", true, 14,
+     {0x2C, 0xF0, 3, 0, 2, 0, 0xC9, 0xB8, 3, 1, 2, 0, 0xCB, 0x8E}},
+    {"two addresses, by byte from 0", true, 14,
+     {0x2C, 0xF0, 3, 0, 2, 0, 0xC9, 0xB8, 3, 2, 2, 0, 0xCB, 0x8E}},
+    {"two addresses, both position 1", true, 14,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 3, 1, 2, 0, 0xCB, 0x8E}},
+    {"two addresses, kind given once, by count", true, 13,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 2, 2, 0, 0xCB, 0x8E}},
+    {"two addresses, kind given once, by byte", true, 13,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 3, 2, 0, 0xCB, 0x8E}},
+    {"two from blocks, position by count", true, 12,
+     {0x2C, 0xF0, 1, 1, 2, 0x13, 2, 1, 2, 2, 0x16, 6}},
+    {"two from blocks, position by byte", true, 12,
+     {0x2C, 0xF0, 1, 1, 2, 0x13, 2, 1, 3, 2, 0x16, 6}},
+    {"address and block, position by count", true, 13,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 1, 2, 2, 0x16, 6}},
+    {"address and block, position by byte", true, 13,
+     {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8, 1, 3, 2, 0x16, 6}},
+    {"first of two requests", true, 8, {0x2C, 0xF0, 3, 1, 2, 0, 0xC9, 0xB8}},
+    {"second at position 0", false, 8, {0x2C, 0xF0, 3, 0, 2, 0, 0xCB, 0x8E}},
+    {"second at position 1", false, 8, {0x2C, 0xF0, 3, 1, 2, 0, 0xCB, 0x8E}},
+    {"second at position 2", false, 8, {0x2C, 0xF0, 3, 2, 2, 0, 0xCB, 0x8E}},
+    {"second at position 3", false, 8, {0x2C, 0xF0, 3, 3, 2, 0, 0xCB, 0x8E}},
+    {"second from a block, position 2", false, 7, {0x2C, 0xF0, 1, 2, 2, 0x16, 6}},
+    {"second from a block, position 3", false, 7, {0x2C, 0xF0, 1, 3, 2, 0x16, 6}},
+    {"another list beside it", false, 8, {0x2C, 0xF1, 3, 1, 2, 0, 0xCB, 0x8E}},
+};
+constexpr uint8_t BMW_LIST_TRY_COUNT = sizeof(BMW_LIST_TRIES) / sizeof(BMW_LIST_TRIES[0]);
+
+// A list from a block returns the memory behind its values. Comparing that with memory shows where
+// the values are that have no known address yet: block, first byte, length.
+constexpr uint8_t BMW_ADDRESS_HINTS[][3] = {
+    {0x14, 2, 12}, {0x14, 2, 40}, // knock correction
+    {0x18, 1, 10}, {0x18, 1, 40}, // speed
+    {0x13, 10, 12}, {0x13, 10, 40}, // throttle angle
+    {0x17, 0, 12}, {0x17, 0, 40}, // short term trim
+    {0x11, 2, 5}, {0x11, 2, 40}, // closed loop flag
+};
+constexpr uint8_t BMW_HINT_COUNT = sizeof(BMW_ADDRESS_HINTS) / sizeof(BMW_ADDRESS_HINTS[0]);
+constexpr uint16_t BMW_HINT_MEMORY = 0xC400; // where most known values are
+constexpr uint8_t BMW_HINT_MEMORY_READS = 20; // of 128 bytes each
+
+constexpr uint8_t BMW_GROUP_TEST_PASSES = 20;
 
 // Memory test: checks where in RAM the ECU keeps the values that the data blocks report. Each round
 // reads a block and then the places that seem to hold the same values, close together in time.
@@ -178,7 +236,7 @@ inline bool bmwIsPending(const uint8_t *b, size_t n) {
 
 struct BmwExchange {
   BmwResult result;
-  uint8_t tx[16];
+  uint8_t tx[BMW_MSG_MAX];
   size_t txLen;
   uint8_t rx[BMW_MSG_MAX]; // echo if BadEcho, otherwise the last reply
   size_t rxLen;

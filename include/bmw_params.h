@@ -15,7 +15,7 @@
 constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"RPM", 0, 2, 0x18, 2, false, 1.0f, 0.0f, 0, 0, 0xC950},
     {"MAP", 0, 2, 0x13, 2, false, 0.0036621653f, 0.0f, 1, 0, 0xC9B8}, // kPa absolute, after the charger
-    {"AirMass", 0, 2, 0x16, 0, false, 0.25f, 0.0f, 2, 0, 0xC73C}, // kg/h, calculated by the ECU
+    {"AirMass", 0, 2, 0x16, 0, false, 0.25f, 0.0f, 2, 0, 0xC9AC}, // kg/h, calculated by the ECU
     {"InjTime", 0, 2, 0x19, 4, false, 0.0039999542f, 0.0f, 3, 0, 0xCBAC}, // ms
     {"KnockCor", 0, 2, 0x14, 2, true, 0.001459144f, 0.0f, 2}, // deg; negative = timing pulled
     {"KnockLvl", 0, 1, 0x14, 8, false, 1.0f, 0.0f, 0, 0, 0xC460, true}, // noise of cylinder 1, not a count

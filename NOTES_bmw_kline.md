@@ -179,17 +179,25 @@ Engine off, the ECU opened both the standard (0x81) and the development (0x86) s
 the list with `2C F0 04`. The timing service (0x83) stayed refused with 0x80, so the wait before a reply
 cannot be shortened. Reads took the same time during and after the test.
 
-Only one value was tried. BMW logging now lists all values it can (`include/bmw_list.h`). Not known yet:
-- how many values fit, and whether the fourth byte counts values or bytes. The code tries both.
-- whether a list can hold bytes of a data block (`2C F0 01 ...`). BMW TEST tries it. If so, the knock
-  correction could join the list, for about 12 rows a second.
+A second test, engine off in the standard session:
+- `2C F0 01 01 06 16 09` (6 bytes of block 0x16) was accepted, so lists can also name a data block. It
+  returned `00 A3 03 AD 00 58`. That is memory from 0xE7ED, low byte first, not the bytes of the block.
+  It fits if the 9 counts from 0 and the ECU copies memory from where that value is.
+- A second value in a request of its own was refused with code 0x50, from a block at position 2 and from
+  memory at position 3. So the logger fell back to data blocks, at 2.75 rows a second (364 ms a row).
 
-Expected times: a list of n bytes takes 36 + 1.15 x (14 + n) ms, so 73 ms for the 18 bytes of the
-default list. With block 0x14 on every second row and a slow block on every tenth, a row takes about
-118 ms.
+In KWP2000 one request can describe several values. That has not been tried yet. BMW TEST now tries it
+in several forms, and BMW logging tries four of them each time it connects (`include/bmw_groups.h`).
+
+If the ECU takes one value only, memory reads are the fastest way left: RPM (2 bytes), air mass and MAP
+together (14 bytes from 0xC9AC), injection time (2 bytes), and one more request in turn. That is about
+240 ms a row. With all values in one list, a row would take about 85 ms.
+
+BMW TEST also asks for the memory behind values that have no known address (knock correction, speed,
+throttle angle, short term trim, closed loop), and saves 0xC400 to 0xCDFF to compare it with.
 
 ### Next steps
 1. Check speed (block 0x18 byte 1) while driving.
-2. Run BMW TEST with the engine off to measure the full list, then log and compare the row rate.
+2. Run BMW TEST with the engine off, then log and compare the row rate.
 3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.

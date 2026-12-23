@@ -71,23 +71,22 @@ started into. Switching to another mode stops and closes the current log.
 Works like normal logging, with its own parameter list, but reads the engine ECU over BMW's own
 protocol on the same wiring. It takes about 10 seconds to connect: the ECU has to end its OBD session
 first, and then the values are set up and checked. Nothing is stored in the ECU. Made for a 2006 R53.
-The decoding matches BMW's ISTA software in every reading of a capture from that car.
 
-The ECU waits about 36 ms before every reply, so the logger has it send most values together, in one
-temporary list. The ECU forgets the list when you leave the mode or turn the ignition off. The
-default parameters should give 8 to 9 rows a second (calculated, not yet measured):
+The ECU waits about 36 ms before every reply, so the rate depends on the number of requests, not the
+number of values. The logger looks for the fastest way when it connects:
 
-- **New in every row:** the values in the list. These have a memory address in
-  [include/bmw_params.h](include/bmw_params.h).
-- **New in every second row:** **KnockCor**, **KnockV** and **Ign1** to **Ign4**. Without them, expect about
-  12 rows a second.
-- **New every few seconds:** all others, such as **Speed**, **ThrDeg**, **STFT1** and **ClLoop**. They take
-  turns, so each one you add makes the others slower, not the rows.
+1. **A list:** the ECU sends all values together, for up to 12 rows a second. It forgets the list when
+   you leave the mode or turn the ignition off. Not yet seen to work: the R53 took a list with one value,
+   but refused a second one the first way it was tried.
+2. **Memory:** values that are close together in the ECU's memory are read together, for about 4 rows a
+   second. **RPM**, **MAP**, **AirMass** and **InjTime** are new in every row. Knock and ignition values
+   take turns, so each is new in about every fourth row. All others take a few seconds.
+3. **Data blocks:** the ECU's normal way, at about 2.75 rows a second. The knock values of cylinders 2
+   to 4 and **Ign** are empty then.
 
 The memory addresses fit one ECU software version. Before using a value, the logger compares it with
-the same value in the ECU's normal data blocks, and reads the block instead if they differ. If the ECU
-does not accept the list at all, everything comes from blocks, at about 2.75 rows a second. The knock
-levels and **Ign** can't be checked this way, and without the list their columns are empty.
+the same value in the ECU's data blocks, and reads the block instead if they differ. The knock levels,
+knock energies and **Ign** can't be checked this way.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
 - **KnockCor** is the ignition correction for knock. Negative means timing was pulled.
@@ -122,14 +121,14 @@ back afterwards, so what you see is what the ECU still holds.
 
 ### BMW test mode
 
-Finds out what the engine ECU answers over BMW's own diagnostic protocol, and tests the value list
-that BMW logging uses. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
+Finds out what the engine ECU answers over BMW's own diagnostic protocol, and looks for faster ways to
+read it. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
 itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
 identification and reads each known data block. What comes next depends on the engine:
 
-- **Engine off:** sets up a temporary list with every value it can hold, checks each value and
-  measures the speed. It also tries a list made from data blocks. It clears the list at the end, and
-  turning the ignition off clears it too. This takes about 15 seconds.
+- **Engine off:** tries many ways to put several values into one temporary list, in two kinds of
+  diagnostic session, then checks each value and measures the speed. It clears the list at the end,
+  and turning the ignition off clears it too. This takes about 30 seconds.
 - **Engine running:** the screen says **CHANGE THE REVS**. Move them slowly between idle and 3,000 rpm
   until it is done, about 40 seconds. It compares places in the ECU's memory with the known values.
 
