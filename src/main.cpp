@@ -224,7 +224,7 @@ uint8_t screenDecimals(const PidCatalogEntry *entry) {
 
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
-// The unit always boots into Logging.
+// The unit boots into the log mode used last, see loadLogMode().
 enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog, SendLogs };
 
 bool isLogMode(AppMode mode) { return mode == AppMode::Logging || mode == AppMode::BmwLog; }
@@ -298,6 +298,9 @@ struct SdLock {
   SdLock() { xSemaphoreTake(sdMutex, portMAX_DELAY); }
   ~SdLock() { xSemaphoreGive(sdMutex); }
 };
+
+// Where settings are kept in flash (Preferences).
+constexpr char PREFS_NAME[] = "klogger";
 
 SharedState shared = {};
 portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
@@ -1467,7 +1470,7 @@ void sdMonitorTask(void *) {
 // the radio is what makes esp_random() truly random.
 String wifiPassword() {
   Preferences prefs;
-  prefs.begin("klogger");
+  prefs.begin(PREFS_NAME);
   String password = prefs.getString("wifipass", "");
   if (password.length() != WIFI_PASSWORD_LEN) {
     const char letters[] = "abcdefghjkmnpqrstuvwxyz23456789"; // none that look alike
@@ -2254,6 +2257,30 @@ bool wasTouched = false;
 uint32_t lastTapMs = 0;
 AppMode modeBeforeSending = AppMode::Logging; // DONE goes back to it
 
+// The last log mode is kept in flash, so it needs no card and survives a firmware update.
+constexpr char PREF_BMW_LOG[] = "bmwlog";
+
+AppMode loadLogMode() {
+  Preferences prefs;
+  prefs.begin(PREFS_NAME);
+  const bool bmw = prefs.getBool(PREF_BMW_LOG, false);
+  prefs.end();
+  return bmw ? AppMode::BmwLog : AppMode::Logging;
+}
+
+// Writes only when the choice changed, to spare the flash.
+void saveLogMode(AppMode mode) {
+  if (mode == loadLogMode()) {
+    return;
+  }
+  Preferences prefs;
+  prefs.begin(PREFS_NAME);
+  if (prefs.putBool(PREF_BMW_LOG, mode == AppMode::BmwLog) == 0) {
+    Serial.println("Mode: could not be saved for the next start");
+  }
+  prefs.end();
+}
+
 void selectMode(AppMode mode) {
   screen = Screen::Mode;
   if (mode == appMode) {
@@ -2262,6 +2289,9 @@ void selectMode(AppMode mode) {
   loggingRequested = false; // closes the log; recording never resumes by itself
   codesPage = 0;
   appMode = mode;
+  if (isLogMode(mode)) {
+    saveLogMode(mode);
+  }
 }
 
 void handleTap(int32_t x, int32_t y) {
@@ -2461,6 +2491,7 @@ void setup() {
   analogSetPinAttenuation(PIN_LAMBDA_ADC, ADC_11db);
 
   loadConfig();
+  appMode = loadLogMode();
 
   // Logger runs on core 0; the Arduino loop (UI) stays on core 1.
   xTaskCreatePinnedToCore(loggerTask, "logger", 8192, nullptr, 3, nullptr, 0);

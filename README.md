@@ -55,8 +55,9 @@ the update rate in Hz.
 ### Modes
 
 Tap **MENU** at the top right to switch between logging, BMW logging, code scanning and the BMW
-test, to choose the logged parameters, or to send logs to a phone. The unit always boots into
-logging mode. Switching to another mode stops and closes the current log.
+test, to choose the logged parameters, or to send logs to a phone. The unit starts in the
+logging mode used last, normal or BMW, and remembers it without power. The other modes are never
+started into. Switching to another mode stops and closes the current log.
 
 ### BMW logging mode
 
