@@ -14,6 +14,7 @@
 #include <StreamString.h>
 #include <WiFi.h>
 #include <atomic>
+#include <initializer_list>
 
 #include "bmw_diag.h"
 #include "bmw_params.h"
@@ -256,7 +257,8 @@ struct BmwTestState {
   uint8_t steps;
   bool answered;  // the ECU replied to the identification request
   uint8_t blocks; // data blocks the ECU sent
-  uint16_t memory; // bytes of RAM the ECU sent
+  bool running;   // the engine was running
+  bool revs;      // the driver should change the revs now
   bool badEcho;   // a request was not heard back on the wire
   bool saved;
   char fileName[20];
@@ -1121,43 +1123,122 @@ private:
 
 // Asks the ECU to identify itself, reads every known data block, then measures how fast the most
 // wanted blocks can be read. Saves the raw messages. Stops early if the user leaves the mode.
-// Reads the ECU's RAM into the report, a page at a time, each followed by one data block.
-// Leaves an area at the first page the ECU does not send.
-template <typename Publish, typename Left>
-void readBmwMemory(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
-  const uint8_t firstStep = t.step;
-  uint8_t pagesBefore = 0, turn = 0;
-  char name[48];
-  file.text.println("\nMemory, with a data block after each page. @ = ms since power-on");
-  for (const BmwMemoryArea &area : BMW_MEMORY_AREAS) {
-    for (uint16_t offset = 0; offset < area.size && !left(); offset += BMW_MEMORY_PAGE) {
-      const uint32_t address = area.start + offset;
-      const uint8_t read[] = {KWP_READ_MEMORY, (uint8_t)(address >> 16), (uint8_t)(address >> 8),
-                              (uint8_t)address, BMW_MEMORY_PAGE};
-      snprintf(name, sizeof(name), "%s %06lX @%lu", area.name, (unsigned long)address,
-               (unsigned long)millis());
-      bmwExchange(Serial1, read, sizeof(read), BMW_FAST_GAP_MS, x);
-      bmwPrintExchange(file.text, name, x);
-      if (x.result != BmwResult::Ok) {
-        bmwPrintExchange(Serial, name, x);
-        break;
-      }
-      t.memory += BMW_MEMORY_PAGE;
-
-      const uint8_t block[] = {KWP_READ_BLOCK,
-                               BMW_COMPARE_BLOCKS[turn++ % sizeof(BMW_COMPARE_BLOCKS)]};
-      snprintf(name, sizeof(name), "Block %02X @%lu", block[1], (unsigned long)millis());
-      bmwExchange(Serial1, block, sizeof(block), BMW_FAST_GAP_MS, x);
-      bmwPrintExchange(file.text, name, x);
-      file.saveIfBig();
-      t.step++;
-      publish();
+// Reads the main blocks over and over and reports how long it took.
+void bmwSpeedTest(BmwReport &file, BmwExchange &x, const char *name) {
+  uint16_t good = 0, asked = 0;
+  const uint32_t start = millis();
+  for (uint8_t i = 0; i < BMW_SPEED_ROUNDS * sizeof(BMW_SPEED_BLOCKS); i++) {
+    const uint8_t read[] = {KWP_READ_BLOCK, BMW_SPEED_BLOCKS[i % sizeof(BMW_SPEED_BLOCKS)]};
+    bmwExchange(Serial1, read, sizeof(read), BMW_FAST_GAP_MS, x);
+    asked++;
+    good += x.result == BmwResult::Ok;
+    if (asked - good >= BMW_SPEED_MAX_FAILURES) {
+      break;
     }
-    pagesBefore += area.size / BMW_MEMORY_PAGE;
-    t.step = firstStep + pagesBefore; // counts the pages skipped, if any
+  }
+  file.text.printf("Speed, %s: %u of %u reads OK in %lu ms\n", name, good, asked,
+                   (unsigned long)(millis() - start));
+}
+
+// Tries the temporary settings that could make logging faster, in each session. Only runs with the
+// engine off, and always puts the defaults back.
+template <typename Publish, typename Left>
+void bmwSettingsTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
+  auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
+    bmwExchange(Serial1, request.begin(), request.size(), BMW_REQUEST_GAP_MS, x);
+    bmwPrintExchange(file.text, name, x);
+    bmwPrintExchange(Serial, name, x);
+    return x.result == BmwResult::Ok;
+  };
+  auto readTiming = [&](const char *name, BmwTiming which, uint8_t *values) {
+    if (!ask(name, {KWP_TIMING, which}) || x.rxLen != 7 + BMW_TIMING_VALUES) {
+      return false;
+    }
+    memcpy(values, x.rx + 6, BMW_TIMING_VALUES);
+    return true;
+  };
+
+  file.text.println("\nSettings test, engine off");
+  for (uint8_t session : BMW_SESSIONS) {
+    const bool engineOff = ask("Engine check", {KWP_READ_BLOCK, 0x18}) && !x.rx[8] && !x.rx[9];
+    if (left() || !engineOff) {
+      break;
+    }
+    if (ask(session == 0x81 ? "Open standard session" : "Open development session",
+            {KWP_OPEN_SESSION, session})) {
+      bmwSpeedTest(file, x, "default timing");
+
+      // A list of our own, holding the two bytes that seem to be MAP.
+      if (ask("Define own block", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, 0x03, 1, 2, 0x00, 0xC9, 0xB8})) {
+        ask("Read own block", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
+        ask("Clear own block", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, 0x04});
+      }
+
+      uint8_t limits[BMW_TIMING_VALUES], used[BMW_TIMING_VALUES];
+      const bool known = readTiming("Timing limits", TIMING_LIMITS, limits) &&
+                         readTiming("Timing in use", TIMING_IN_USE, used);
+      if (known && limits[0] < used[0]) {
+        // Only the wait changes, and only to a value the ECU says it allows.
+        ask("Set shortest wait", {KWP_TIMING, TIMING_SET, limits[0], used[1], used[2], used[3],
+                                  used[4]});
+        bmwSpeedTest(file, x, "shortest wait");
+        ask("Set default timing", {KWP_TIMING, TIMING_DEFAULTS});
+      }
+      ask("Close session", {KWP_CLOSE_SESSION});
+    }
+    t.step++;
     publish();
   }
-  Serial.printf("BMW test: %u bytes of memory read\n", t.memory);
+  bmwSpeedTest(file, x, "after the settings test");
+}
+
+// One read of the memory test, added to the report with its time.
+void bmwMemoryRead(BmwReport &file, BmwExchange &x, const BmwMemoryRead &r) {
+  char name[32];
+  uint8_t request[5];
+  uint8_t len;
+  if (r.block) {
+    request[0] = KWP_READ_BLOCK;
+    request[1] = r.block;
+    len = 2;
+    snprintf(name, sizeof(name), "Block %02X @%lu", r.block, (unsigned long)millis());
+  } else {
+    request[0] = KWP_READ_MEMORY;
+    request[1] = 0;
+    request[2] = r.address >> 8;
+    request[3] = r.address & 0xFF;
+    request[4] = r.size;
+    len = 5;
+    snprintf(name, sizeof(name), "RAM %04X @%lu", r.address, (unsigned long)millis());
+  }
+  bmwExchange(Serial1, request, len, BMW_FAST_GAP_MS, x);
+  bmwPrintExchange(file.text, name, x);
+}
+
+// Compares memory with the data blocks while the driver changes the revs.
+template <typename Publish, typename Left>
+void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
+  file.text.println("\nMemory test, with changing revs. @ = ms since power-on");
+  t.revs = true;
+  publish();
+  for (uint8_t round = 0; round < BMW_MEMORY_ROUNDS && !left(); round++) {
+    for (const BmwMemoryRead &r : BMW_MEMORY_ROUND) {
+      bmwMemoryRead(file, x, r);
+      int32_t correction = 0;
+      if (r.block == 0x14 && x.result == BmwResult::Ok &&
+          bmwDecode(findInCatalog(BMW_CATALOG, BMW_CATALOG_SIZE, "KnockCor"), x.rx + 6, x.rxLen - 7,
+                    correction) &&
+          correction != 0) {
+        for (const BmwMemoryRead &k : BMW_KNOCK_MEMORY) {
+          bmwMemoryRead(file, x, k);
+        }
+      }
+    }
+    file.saveIfBig();
+    t.step++;
+    publish();
+  }
+  t.revs = false;
 }
 
 void runBmwTest() {
@@ -1166,8 +1247,7 @@ void runBmwTest() {
   StreamString &report = file.text;
   BmwTestState t = {};
   t.state = BmwState::Running;
-  t.steps = 1 + BMW_BLOCK_COUNT + sizeof(BMW_SPEED_GAPS_MS) + sizeof(BMW_TIMING_READS) +
-            BMW_MEMORY_PAGES;
+  t.steps = 1 + BMW_BLOCK_COUNT;
   auto publish = [&] { updateShared([&](SharedState &s) { s.bmw = t; }); };
   auto left = [] { return appMode != AppMode::BmwTest; };
   auto print = [&](const char *name) {
@@ -1203,41 +1283,19 @@ void runBmwTest() {
     bmwExchange(Serial1, read, sizeof(read), BMW_REQUEST_GAP_MS, x);
     print(name);
     t.blocks += x.result == BmwResult::Ok;
-    t.step++;
-    publish();
-  }
-
-  // Skipped if no block could be read: every request would only time out.
-  for (uint8_t i = 0; t.blocks && i < sizeof(BMW_SPEED_GAPS_MS) && !left(); i++) {
-    uint16_t good = 0, asked = 0;
-    const uint32_t start = millis();
-    for (uint8_t round = 0; round < BMW_SPEED_ROUNDS && !left(); round++) {
-      for (uint8_t id : BMW_SPEED_BLOCKS) {
-        const uint8_t read[] = {KWP_READ_BLOCK, id};
-        bmwExchange(Serial1, read, sizeof(read), BMW_SPEED_GAPS_MS[i], x);
-        asked++;
-        good += x.result == BmwResult::Ok;
-      }
+    if (BMW_BLOCKS[i].id == 0x18 && x.result == BmwResult::Ok) {
+      t.running = x.rx[8] || x.rx[9]; // RPM
     }
-    char line[96];
-    snprintf(line, sizeof(line), "Speed, %u ms gap: %u of %u reads OK in %lu ms",
-             BMW_SPEED_GAPS_MS[i], good, asked, (unsigned long)(millis() - start));
-    report.println(line);
-    Serial.println(line);
     t.step++;
     publish();
   }
 
-  for (uint8_t i = 0; t.blocks && i < sizeof(BMW_TIMING_READS) && !left(); i++) {
-    const uint8_t read[] = {KWP_TIMING, BMW_TIMING_READS[i]};
-    bmwExchange(Serial1, read, sizeof(read), BMW_REQUEST_GAP_MS, x);
-    print(i == 0 ? "Timing limits" : "Timing in use");
-    t.step++;
-    publish();
-  }
-
-  if (t.blocks && !left()) {
-    readBmwMemory(file, x, t, publish, left);
+  if (t.running && !left()) {
+    t.steps += BMW_MEMORY_ROUNDS;
+    bmwMemoryTest(file, x, t, publish, left);
+  } else if (t.blocks && !left()) {
+    t.steps += sizeof(BMW_SESSIONS);
+    bmwSettingsTest(file, x, t, publish, left);
   }
   if (left()) {
     if (file.fileName()[0]) {
@@ -1247,8 +1305,9 @@ void runBmwTest() {
     return;
   }
 
-  report.printf("\nECU answered: %s, blocks read: %u of %u, memory read: %u bytes\n",
-                t.answered ? "yes" : "no", t.blocks, BMW_BLOCK_COUNT, t.memory);
+  report.printf("\nECU answered: %s, blocks read: %u of %u, engine %s\n",
+                t.answered ? "yes" : "no", t.blocks, BMW_BLOCK_COUNT,
+                t.running ? "running" : "off");
   file.save();
   const bool saved = file.ok();
   Serial.printf("BMW test: %s %s\n", saved ? "saved" : "could not save", file.fileName());
@@ -1991,6 +2050,12 @@ void drawBmwBody(const SharedState &s) {
     return;
   }
   if (t.state == BmwState::Running) {
+    if (t.revs) {
+      snprintf(text, sizeof(text), "Round %u of %u", t.step - BMW_BLOCK_COUNT, BMW_MEMORY_ROUNDS);
+      drawCodesMessage("CHANGE THE REVS", C_WARN, "Slowly: idle to 3000 and back");
+      lcd.drawString(text, SCREEN_W / 2, 210);
+      return;
+    }
     snprintf(text, sizeof(text), "Request %u of %u", t.step + 1, t.steps);
     drawCodesMessage("TESTING...", C_WARN,
                      t.step == 0 ? "Waiting for a quiet K-line first" : text);
@@ -2009,8 +2074,8 @@ void drawBmwBody(const SharedState &s) {
   lcd.drawString(t.saved ? text : "NOT SAVED: check the SD card", SCREEN_W / 2, 210);
   if (t.answered) {
     lcd.setTextColor(C_DIM);
-    snprintf(text, sizeof(text), "Memory read: %u bytes", t.memory);
-    lcd.drawString(text, SCREEN_W / 2, 234);
+    lcd.drawString(t.running ? "Memory test done" : "Settings test done",
+                   SCREEN_W / 2, 234);
   }
 }
 

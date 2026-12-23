@@ -121,12 +121,40 @@ Hot idle, about 2,000 rpm with no load, and ignition on with the engine off. No 
   is taking out about 9% there. The +11% of 2026-12-22 came with 64 deg C intake air.
 - A/C pressure read 0.9 bar every time, engine off included, from a sensor voltage of 0.40 V. ISTA shows
   the same. A charged system at rest should read several bar.
-- The closed loop flag was 1 with the engine running and 0 with it off.
+
+### ECU memory (2026-12-23)
+Read with service 0x23 (`23 00 <high> <low> <length>`), which needs no session or security access.
+IRAM and XRAM read fully. EXRAM answers from 0xC000 to 0xD7FF and refuses 0xD800 up (code 0x52).
+Values are low byte first. The timing service (0x83) is refused with code 0x80, "not supported in the
+current diagnostic mode".
+
+Places that fit the data blocks at engine off, warm idle and about 2,100 rpm, with the same scaling:
+
+| Address | Bytes | Seems to be |
+| --- | --- | --- |
+| 0xC950, 0xC864, 0xCA70 | 2 | Engine speed |
+| 0xC9B8 | 2 | MAP (the only match) |
+| 0xC9AC, 0xC9AE, 0xC852, 0xC73A | 2 | Air mass |
+| 0xC8DC, 0xCBAC, 0xCBC8 | 2 | Injection time |
+| 0xC40F | 1 | Load (the only match) |
+| 0xC416 | 1 | Ignition angle, as 0.375 x raw - 23.625 (the only match) |
+| 0xC460-0xC463 | 1 each | Knock noise level, one per cylinder |
+| 0xC8EA-0xC8F1 | 2 each | Knock energy, one per cylinder |
+
+These are candidates from three snapshots, not proven. BMW TEST now checks them with changing revs. The
+knock correction was 0 throughout, so its place is unknown.
+
+A read costs about 36 ms of waiting plus 18 ms of framing before any data, so scattered values are not
+much cheaper than blocks. The best mix found is block 0x14, 0xC9AC-0xC9B9 (air mass and MAP), and RPM and
+injection time on their own: about 250 ms, or 4 rows a second, against 2.75 measured now.
+
+The closed loop flag is confirmed: it changed from 0 to 1 in a log at the moment the short term trim
+left 0 and the wideband reading moved to 1.0.
 
 ### Next steps
 1. Check speed (block 0x18 byte 1) while driving.
-2. Go faster. The BMW test now reads the timing settings (service 0x83, read functions only) and RAM
-   (service 0x23, IRAM 0xF600-0xFDFF, XRAM 0xE000-0xE7FF, EXRAM 0xC000-0xDFFF, all from the EDIABAS
-   file). If the ECU allows it and the values can be found there, one request could cover several.
+2. Go faster. The wait before each reply is the main limit. BMW TEST tries, with the engine off, a
+   standard (0x81) and a development (0x86) session, the shortest wait the ECU allows, and a list of
+   values of our own (service 0x2C). Any of these may be refused.
 3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.

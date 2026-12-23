@@ -43,7 +43,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"LTFTadd", 0, 2, 0x17, 6, true, 0.004f, 0.0f, 3},        // ms, 0 off idle
     {"LTFTmul", 0, 2, 0x17, 10, true, 0.001525902f, 0.0f, 1}, // %, 0 at idle
     {"Altern", 0, 2, 0x11, 5, false, 0.001525902f, 0.0f, 1},  // % alternator load
-    {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02},    // 1 = O2 control on. UNVERIFIED
+    {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02},    // 1 = O2 control on
     {"IdleSet", 0, 2, 0x16, 20, false, 1.0f, 0.0f, 0},        // rpm
     {"ThrPos", 0, 1, 0x13, 14, false, 0.46862745f, 0.0f, 1},  // degrees, coarser than ThrDeg
     {"AcPress", 0, 2, 0x13, 8, false, 0.15686275f, 0.0f, 1},  // bar
