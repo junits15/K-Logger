@@ -6,8 +6,9 @@
 // Catalog of parameters the SD config file can name, and how to scale them.
 // Settings you are likely to change (fast list, lambda curve, screen decimals...) are at the
 // top of src/main.cpp, not here. Only edit this file to add a new OBD-II parameter:
-//   1. add a row to PID_CATALOG (name, mode 0x01 PID, payload bytes), and
-//   2. add its formula to scalePid().
+//   1. add a row to PID_CATALOG (name, mode 0x01 PID, payload bytes),
+//   2. add its formula to scalePid(), and
+//   3. count it in PID_PAGES.
 
 struct PidCatalogEntry {
   const char *name;
@@ -22,6 +23,10 @@ struct PidCatalogEntry {
   float offset = 0;
   uint8_t decimals = 0; // kept in the log; the screen shows one fewer
   uint8_t mask = 0;     // set for on/off flags
+  uint16_t ram = 0;     // where the ECU's memory holds it, if known (see bmw_groups.h)
+  bool ramNoisy = false; // changes with every spark, so it can't be compared with its block
+
+  bool ramOnly() const { return ram && first == 0xFF; }
 };
 
 // Pseudo-PIDs for the external lambda sensor, measured on GPIO35 (see board.h), not the K-line.
@@ -29,18 +34,31 @@ constexpr uint8_t PID_ANALOG_LAMBDA = 0xFE;       // sensor volts
 constexpr uint8_t PID_ANALOG_LAMBDA_RATIO = 0xFD; // lambda
 constexpr uint8_t PID_ANALOG_AFR = 0xFC;          // air-fuel ratio
 
+// A page of the parameter picker on the device: the next count entries of a catalog.
+struct PickPage {
+  const char *title;
+  uint8_t count;
+};
+
+// The order is that of the picker, three to a row.
 constexpr PidCatalogEntry PID_CATALOG[] = {
-    {"FuelSys", 0x03, 2},
-    {"Load", 0x04, 1},  {"Cool", 0x05, 1},  {"STFT1", 0x06, 1},
-    {"LTFT1", 0x07, 1}, {"STFT2", 0x08, 1}, {"LTFT2", 0x09, 1},
-    {"MAP", 0x0B, 1},   {"RPM", 0x0C, 2},   {"Speed", 0x0D, 1},
-    {"Timing", 0x0E, 1}, {"IAT", 0x0F, 1},  {"MAF", 0x10, 2},
-    {"Throttle", 0x11, 1},
-    {"LAMBDA_V", PID_ANALOG_LAMBDA, 0},
-    {"LAMBDA", PID_ANALOG_LAMBDA_RATIO, 0},
-    {"AFR", PID_ANALOG_AFR, 0},
+    {"RPM", 0x0C, 2},       {"Load", 0x04, 1},   {"Speed", 0x0D, 1},
+    {"MAP", 0x0B, 1},       {"MAF", 0x10, 2},    {"IAT", 0x0F, 1},
+    {"Throttle", 0x11, 1},  {"Timing", 0x0E, 1}, {"Cool", 0x05, 1},
+    {"STFT1", 0x06, 1},     {"LTFT1", 0x07, 1},  {"FuelSys", 0x03, 2},
+    {"STFT2", 0x08, 1},     {"LTFT2", 0x09, 1},  {"LAMBDA", PID_ANALOG_LAMBDA_RATIO, 0},
+    {"AFR", PID_ANALOG_AFR, 0}, {"LAMBDA_V", PID_ANALOG_LAMBDA, 0},
 };
 constexpr uint8_t PID_CATALOG_SIZE = sizeof(PID_CATALOG) / sizeof(PID_CATALOG[0]);
+constexpr PickPage PID_PAGES[] = {{"ENGINE, AIR AND FUEL", 17}};
+
+// Whether the pages cover a catalog exactly, with no more than most entries on any of them.
+template <size_t N>
+constexpr bool pagesHold(const PickPage (&pages)[N], uint8_t size, uint8_t most, size_t i = 0) {
+  return i == N ? size == 0
+                : pages[i].count <= most && pages[i].count <= size &&
+                      pagesHold(pages, size - pages[i].count, most, i + 1);
+}
 
 // Case-insensitive lookup of a parameter name.
 inline const PidCatalogEntry *findInCatalog(const PidCatalogEntry *catalog, uint8_t size,

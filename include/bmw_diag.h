@@ -4,9 +4,8 @@
 #include <string.h>
 
 // Raw requests in BMW's own diagnostic protocol (KWP2000*), for reading the engine ECU's data.
-// Logging only uses identification and "read" services. BMW TEST also tries temporary settings, with
-// the engine off: a diagnostic session, a shorter wait before replies, and a list of values to send
-// together. The ECU keeps none of them after the session. Nothing here writes, clears or programs.
+// Uses identification and "read" services, plus a diagnostic session with temporary lists of values to
+// send together. The ECU keeps none of it after the session. Nothing here writes, clears or programs.
 //
 // 9600 baud, even parity, no wake-up needed. Message format, with an XOR checksum:
 //   B8 <to> <from> <data length> <data...> <checksum>
@@ -25,7 +24,6 @@ constexpr uint8_t KWP_READ_MEMORY = 0x23;   // with a 3-byte address and a lengt
 constexpr uint8_t KWP_OPEN_SESSION = 0x10;
 constexpr uint8_t KWP_CLOSE_SESSION = 0x20;
 constexpr uint8_t KWP_DEFINE_LIST = 0x2C;   // which values a block of our own holds
-constexpr uint8_t KWP_TIMING = 0x83;        // with one of BmwTiming
 constexpr uint8_t KWP_NEGATIVE = 0x7F;
 constexpr uint8_t KWP_PENDING = 0x78;       // "still working on it, wait for another reply"
 
@@ -75,14 +73,12 @@ constexpr BmwBlock BMW_BLOCKS[] = {
 };
 constexpr uint8_t BMW_BLOCK_COUNT = sizeof(BMW_BLOCKS) / sizeof(BMW_BLOCKS[0]);
 
-// Settings test. The other sessions the EDIABAS file lists are for the factory and for programming.
-constexpr uint8_t BMW_SESSIONS[] = {0x81, 0x86}; // standard, development
-enum BmwTiming : uint8_t { TIMING_LIMITS = 0, TIMING_DEFAULTS = 1, TIMING_IN_USE = 2, TIMING_SET = 3 };
-constexpr uint8_t BMW_TIMING_VALUES = 5; // the first is the ECU's shortest wait before a reply
+// A data block of our own, which exists only during a session. See bmw_groups.h.
 constexpr uint8_t BMW_OWN_BLOCK = 0xF0;
-constexpr uint8_t BMW_SPEED_BLOCKS[] = {0x14, 0x16, 0x18, 0x19};
-constexpr uint8_t BMW_SPEED_ROUNDS = 10;
-constexpr uint8_t BMW_SPEED_MAX_FAILURES = 3;
+constexpr uint8_t BMW_STANDARD_SESSION = 0x81;
+enum BmwListAction : uint8_t { LIST_FROM_BLOCK = 1, LIST_FROM_MEMORY = 3, LIST_CLEAR = 4 };
+constexpr uint8_t BMW_TABLE_BYTES = 72; // read of each block's address table, see bmw_groups.h
+constexpr uint8_t BMW_GROUP_TEST_PASSES = 20;
 
 // Memory test: checks where in RAM the ECU keeps the values that the data blocks report. Each round
 // reads a block and then the places that seem to hold the same values, close together in time.
@@ -182,7 +178,7 @@ inline bool bmwIsPending(const uint8_t *b, size_t n) {
 
 struct BmwExchange {
   BmwResult result;
-  uint8_t tx[16];
+  uint8_t tx[BMW_MSG_MAX];
   size_t txLen;
   uint8_t rx[BMW_MSG_MAX]; // echo if BadEcho, otherwise the last reply
   size_t rxLen;

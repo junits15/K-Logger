@@ -62,27 +62,44 @@ the update rate in Hz.
 ### Modes
 
 Tap **MENU** at the top right to switch between logging, BMW logging, code scanning and the BMW
-test, to choose the logged parameters, or to send logs to a phone. The unit starts in the
+test, to choose the logged parameters, or to open the Wi-Fi link to a phone. The unit starts in the
 logging mode used last, normal or BMW, and remembers it without power. The other modes are never
 started into. Switching to another mode stops and closes the current log.
 
 ### BMW logging mode
 
 Works like normal logging, with its own parameter list, but reads the engine ECU over BMW's own
-protocol on the same wiring. It takes about 6 seconds to connect, because the ECU has to end its
-OBD session first. It only reads; it changes nothing in the ECU. Made for a 2006 R53.
-The decoding matches BMW's ISTA software in every reading of a capture from that car.
+protocol on the same wiring. It takes about 10 seconds to connect: the ECU has to end its OBD session
+first, and then the values are set up and checked. Nothing is stored in the ECU. Made for a 2006 R53.
 
-The ECU sends values in blocks, so the rate depends on how many blocks are read, not how many
-values. The default list reads five blocks every pass: engine speed, manifold pressure, air mass,
-injection time, knock and ignition angles all come with them. Each block
-takes about 70 ms on the car, half of it the ECU's own waiting time, so expect about 2.75 rows
-a second. Leaving out everything that needs a block (see
-[include/bmw_params.h](include/bmw_params.h)) makes it faster.
+The ECU waits about 36 ms before every reply, so the rate depends on the number of requests, not the
+number of values. The logger uses the fastest way that works when it connects:
+
+1. **A list:** the ECU sends all values together, so every value is new in every row. This gives 11 rows
+   a second with 19 values from the ECU, measured on a 2006 R53. The ECU forgets the list when you
+   leave the mode or turn the ignition off. If it does not take all values, the logger tries shorter
+   lists.
+2. **Memory:** values that are close together in the ECU's memory are read together, at about 4 rows a
+   second. **RPM**, **MAP**, **AirMass** and **InjTime** are new in every row. Knock and ignition values
+   take turns, so each is new in about every fourth row. All others take a few seconds.
+3. **Data blocks:** the ECU's normal way, at about 2.75 rows a second. The knock values of cylinders 2
+   to 4, **KnkCorA** to **KnkCorD** and **Ign** are empty then.
+
+The memory addresses fit one ECU software version, and some are looked up in the ECU itself. Before using
+a value, the logger compares it with the same value in the ECU's data blocks, and reads the block instead
+if they differ. **KnockLvl**, **KnockEn**, the knock values of cylinders 2 to 4, **KnkCorA** to
+**KnkCorD** and **Ign** can't be checked this way. `BMWLIST.TXT` on the card shows how each value was last read.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
-- **KnockCor** is the ignition correction for knock. Negative means timing was pulled.
-- **KnockLvl** is the background noise level, not a count of knocks.
+- **KnockCor** is the ignition correction for knock. Negative means timing was pulled. That is not
+  proof of knock: the ECU also pulls 6 to 9 degrees when the throttle is opened fast (tip-in).
+- **KnkCorA** to **KnkCorD** are unproven. They may be the correction of each cylinder. To find out, log
+  them with a few fast throttle openings.
+- **KnockLvl** is the background noise level of cylinder 1, not a count of knocks. **KnkLvl2** to
+  **KnkLvl4** are the other cylinders. Which of them is which follows the firing order, and is assumed.
+- **KnockEn** and **KnkEn2** to **KnkEn4** are the knock energy, in the same cylinder order.
+- **Ign** is the ignition angle common to all cylinders. **Ign1** to **Ign4** are the angle of each.
+  It is not known whether they include the knock correction.
 - **ClLoop** is 1 when the ECU corrects the fuelling from its O2 sensor (closed loop).
 - **Speed** is unverified.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
@@ -91,9 +108,11 @@ a second. Leaving out everything that needs a block (see
 
 Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on (green) or off, then **SAVE**. The
 change applies right away and is saved to `KCONFIG.TXT`. Parameters already in the list keep their
-order, and new ones go at the end. In BMW logging mode this edits the BMW list, and a third button
-at the bottom turns the page; the first 12 are shown on screen. Stop logging first: the
-columns of an open log cannot change. If there is no card, the choice lasts until power-off.
+order, and new ones go at the end. The first 12 are shown on screen. Stop logging first: the columns of
+an open log cannot change. If there is no card, the choice lasts until power-off.
+
+In BMW logging mode this edits the BMW list, which has three pages: engine and air, fuel and ignition,
+and knock. A third button at the bottom turns the page.
 
 ### Code scan mode
 
@@ -109,14 +128,14 @@ back afterwards, so what you see is what the ECU still holds.
 
 ### BMW test mode
 
-Finds out what the engine ECU answers over BMW's own diagnostic protocol, and looks for faster ways
-to read it. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
+Finds out what the engine ECU answers over BMW's own diagnostic protocol, and tests the fast way to
+read it that BMW logging uses. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
 itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
 identification and reads each known data block. What comes next depends on the engine:
 
-- **Engine off:** tries temporary communication settings: a diagnostic session, a shorter wait before
-  each reply, and a list of values to send together. It puts the defaults back at the end, and
-  turning the ignition off clears them too. This takes about 25 seconds.
+- **Engine off:** saves the ECU's tables of where its values are in memory, then sets up a temporary
+  list as BMW logging does, with as many values as possible, checks them and measures the speed. It
+  clears the list at the end. This takes about 25 seconds.
 - **Engine running:** the screen says **CHANGE THE REVS**. Move them slowly between idle and 3,000 rpm
   until it is done, about 40 seconds. It compares places in the ECU's memory with the known values.
 
@@ -130,7 +149,7 @@ Nothing is written, cleared or programmed in the ECU. The raw messages are saved
 The logger makes its own Wi-Fi network, so this works anywhere, without an app or internet. It
 does not need the car either, only power for the board.
 
-1. Stop logging, then tap **MENU** and **SEND LOGS**.
+1. Stop logging, then tap **MENU** and **WIFI LINK**.
 2. Scan the code on the screen with the phone's camera to join the logger's Wi-Fi. The name and
    password are also shown, to type in by hand.
 3. The screen then shows a second code. Scan it to open the page, or type the address shown.
@@ -175,7 +194,7 @@ feature, or if a new version passes the check but its update page does not work.
 | Amber | Ready: K-line and SD card are up, logging not started |
 | Green | Logging |
 | Blue | Code scan or BMW test mode, and the ECU is answering |
-| Cyan | Send-logs mode |
+| Cyan | Wi-Fi link mode |
 
 ## Configuration
 

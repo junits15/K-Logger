@@ -4,7 +4,7 @@
 // Core 1: Arduino loop - display and touch (never touches the K-line or SD card).
 // The two sides only share a small snapshot guarded by a spinlock, plus the mode and the
 // requests set by the touch buttons.
-// Send-logs mode pauses the K-line and turns on Wi-Fi, which is off at all other times.
+// Wi-Fi link mode pauses the K-line and turns on Wi-Fi, which is off at all other times.
 
 #include <Arduino.h>
 #include <OBD9141.h>
@@ -17,6 +17,7 @@
 #include <initializer_list>
 
 #include "bmw_diag.h"
+#include "bmw_groups.h"
 #include "bmw_params.h"
 #include "board.h"
 #include "dtc.h"
@@ -62,21 +63,33 @@ const char *const DEFAULT_PARAM_NAMES[] = {
 
 // ---- BMW logging ------------------------------------------------------------
 //
-// The same idea for BMW LOGGING mode, using the names in include/bmw_params.h. The ECU sends
-// values in blocks, one block per request, so what costs time is the number of different blocks.
-// A block is read every pass if any logged value in it is fast.
+// The same idea for BMW LOGGING mode, using the names in include/bmw_params.h. Several values come
+// with each request (see include/bmw_groups.h), so what costs time is the number of requests:
+// - FAST values are read on every pass.
+// - TURN values are fast too, but their requests take turns, one on every pass.
+// - All other values take turns on every BMW_SLOW_EVERY-th pass.
+// A value that comes with a more wanted one is read as often as that one.
+// If grouping does not work with this ECU, data blocks are read as in normal logging: those with a
+// fast value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
 const char *const BMW_FAST_PARAM_NAMES[] = {"RPM",      "MAP",      "AirMass", "InjTime",
                                             "KnockCor", "KnockLvl", "KnockV",  "Ign1"};
+const char *const BMW_TURN_PARAM_NAMES[] = {"KnockCor", "KnkCorA",  "KnkCorB", "KnkCorC", "KnkCorD",
+                                            "KnockLvl", "KnkLvl2",  "KnkLvl3", "KnkLvl4", "KnockV",
+                                            "KnockEn",  "KnkEn2",   "KnkEn3",  "KnkEn4",  "Ign",
+                                            "Ign1"};
+constexpr uint8_t BMW_SLOW_EVERY = 5;
+constexpr uint8_t BMW_MAX_RESTARTS = 5; // of grouping, then only blocks until the next connection
 
 // Used until the [BMW] section of KCONFIG.TXT lists something else.
 const char *const BMW_DEFAULT_PARAM_NAMES[] = {
-    "RPM", "MAP", "AirMass", "InjTime", "KnockCor", "KnockLvl", "Ign1", "LAMBDA", // fast
-    "Load", "Cool", "IAT", "Speed", "LAMBDA_V", "AFR", "Ign2", "Ign3", "Ign4",    // free
-    "ThrDeg", "Pedal", "STFT1", "ClLoop",                                         // some slow
+    "RPM", "MAP", "AirMass", "InjTime", "Ign", "KnockCor", // the first 12 are on the screen
+    "KnockLvl", "KnkLvl2", "KnkLvl3", "KnkLvl4", "LAMBDA", "Load",
+    "Cool", "IAT", "Pedal", "LAMBDA_V", "AFR", "Ign1", "Ign2", "Ign3", "Ign4",
+    "Speed", "ThrDeg", "STFT1", "ClLoop", // these need slow blocks
 };
 
-// Quiet time in ms before each request. Starts with none, which a 2006 R53 accepts. If reads keep failing, it is lengthened
-// until the next reboot, up to the 20 ms that BMW's own software uses.
+// Quiet time in ms before each request. Starts with none, which a 2006 R53 accepts. If reads keep
+// failing, it is lengthened until the next reboot, up to the 20 ms that BMW's own software uses.
 constexpr uint8_t BMW_FAST_GAP_MS = 0;
 constexpr uint8_t BMW_SAFE_GAP_MS = 20;
 
@@ -142,13 +155,14 @@ constexpr const char *CONFIG_TEMP_FILENAME = "/KCONFIG.NEW"; // only exists duri
 constexpr const char *PID_REPORT_FILENAME = "/PIDS.TXT"; // rewritten each boot
 constexpr const char *BMW_REPORT_PREFIX = "BMW_"; // files are BMW_0.TXT, BMW_1.TXT, ...
 constexpr const char *BMW_REPORT_SUFFIX = ".TXT";
+constexpr const char *BMW_GROUPS_FILENAME = "/BMWLIST.TXT"; // how BMW logging last read the values
 constexpr const char *SD_LOG_PREFIX = "KLOG_"; // files are KLOG_0.CSV, KLOG_1.CSV, ...
 constexpr const char *SD_LOG_SUFFIX = ".CSV";
 constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is unreliable
 
 // ---- Wi-Fi ------------------------------------------------------------------
 //
-// Name of the network the logger makes in send-logs mode. Each unit makes up its own password
+// Name of the network the logger makes in Wi-Fi link mode. Each unit makes up its own password
 // the first time, keeps it, and shows it on screen.
 constexpr const char *WIFI_NAME = "K-Logger";
 
@@ -156,10 +170,10 @@ constexpr const char *WIFI_NAME = "K-Logger";
 // END OF USER SETTINGS
 // =============================================================================
 
-constexpr uint8_t MAX_LOG_PARAMS = 44;
+constexpr uint8_t MAX_LOG_PARAMS = 52;
 constexpr uint8_t MAX_SHOWN_PARAMS = 12; // what fits on screen
 constexpr size_t SD_BLOCK_SIZE = 4096;   // write to the card in multiples of 512
-constexpr size_t LOG_LINE_MAX = 512;     // 10 digits + 44 params * 11 chars
+constexpr size_t LOG_LINE_MAX = 600;     // 10 digits + 52 params * 11 chars
 
 template <typename T, size_t N> constexpr uint8_t countOf(const T (&)[N]) { return N; }
 
@@ -174,6 +188,8 @@ struct ParamList {
   const char *section; // in KCONFIG.TXT
   const PidCatalogEntry *catalog;
   uint8_t catalogSize;
+  const PickPage *pages; // of the parameter picker
+  uint8_t pageCount;
   const char *const *fastNames;
   uint8_t fastCount;
   const char *const *defaultNames;
@@ -188,10 +204,10 @@ struct ParamList {
   }
 };
 
-ParamList obdParams = {"[LOG]", PID_CATALOG, PID_CATALOG_SIZE,
+ParamList obdParams = {"[LOG]", PID_CATALOG, PID_CATALOG_SIZE, PID_PAGES, countOf(PID_PAGES),
                        FAST_PARAM_NAMES, countOf(FAST_PARAM_NAMES),
                        DEFAULT_PARAM_NAMES, countOf(DEFAULT_PARAM_NAMES)};
-ParamList bmwParams = {"[BMW]", BMW_CATALOG, BMW_CATALOG_SIZE,
+ParamList bmwParams = {"[BMW]", BMW_CATALOG, BMW_CATALOG_SIZE, BMW_PAGES, countOf(BMW_PAGES),
                        BMW_FAST_PARAM_NAMES, countOf(BMW_FAST_PARAM_NAMES),
                        BMW_DEFAULT_PARAM_NAMES, countOf(BMW_DEFAULT_PARAM_NAMES)};
 
@@ -226,7 +242,7 @@ uint8_t screenDecimals(const PidCatalogEntry *entry) {
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
 // The unit boots into the log mode used last, see loadLogMode().
-enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog, SendLogs };
+enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog, WifiLink };
 
 bool isLogMode(AppMode mode) { return mode == AppMode::Logging || mode == AppMode::BmwLog; }
 
@@ -843,6 +859,65 @@ struct PassResult {
   uint8_t good;      // ... and answered correctly
 };
 
+BmwGroups bmwGroups;
+std::atomic<bool> bmwGroupsStale{false}; // the choice of parameters changed
+
+BmwTier bmwTierOf(const PidCatalogEntry *entry) {
+  for (const char *name : BMW_TURN_PARAM_NAMES) {
+    if (strcasecmp(entry->name, name) == 0) {
+      return BMW_OFTEN;
+    }
+  }
+  return isFastParam(bmwParams, entry) ? BMW_EVERY_PASS : BMW_SELDOM;
+}
+
+// How often a data block is wanted for values that no group supplies.
+BmwTier bmwBlockTier(const ParamList &list, uint8_t block) {
+  BmwTier tier = BMW_NOT_LOGGED;
+  for (uint8_t i = 0; i < list.count; i++) {
+    if (list.pids[i]->block == block && bmwGroups.groupOf(list.pids[i]) == BmwGroups::NONE) {
+      tier = min(tier, bmwTierOf(list.pids[i]));
+    }
+  }
+  return tier;
+}
+
+// The one extra request of a pass: a group or a data block, or neither.
+struct BmwTurn {
+  uint8_t group = BmwGroups::NONE;
+  uint8_t block = 0;
+};
+
+BmwTurn bmwNextTurn(const ParamList &list, uint32_t passIndex) {
+  static uint8_t turns[BMW_NOT_LOGGED] = {};
+  for (BmwTier tier : {BMW_SELDOM, BMW_OFTEN}) {
+    if (tier == BMW_SELDOM && passIndex % BMW_SLOW_EVERY != 0) {
+      continue;
+    }
+    BmwTurn due[BMW_GROUPS_MAX + MAX_LOG_PARAMS];
+    uint8_t count = 0;
+    for (uint8_t g = 0; g < bmwGroups.groupCount(); g++) {
+      if (bmwGroups.tier(g) == tier) {
+        due[count++].group = g;
+      }
+    }
+    for (uint8_t i = 0; i < list.count; i++) {
+      const uint8_t block = list.pids[i]->block;
+      bool listed = !block || block == BMW_OWN_BLOCK;
+      for (uint8_t j = 0; j < count && !listed; j++) {
+        listed = due[j].block == block;
+      }
+      if (!listed && bmwBlockTier(list, block) == tier) {
+        due[count++].block = block;
+      }
+    }
+    if (count) {
+      return due[turns[tier]++ % count];
+    }
+  }
+  return {};
+}
+
 // Reads every parameter due on this pass and logs one row.
 PassResult pollOnce(uint32_t passIndex) {
   ParamLock params;
@@ -856,8 +931,21 @@ PassResult pollOnce(uint32_t passIndex) {
   uint32_t lambdaMilliVolts = 0;
   bool lambdaRead = false;
 
+  const bool useGroups = runMode == AppMode::BmwLog && bmwGroups.active();
+  const BmwTurn turn = useGroups ? bmwNextTurn(list, passIndex) : BmwTurn();
+  bool groupRead[BMW_GROUPS_MAX] = {};
+  for (uint8_t g = 0; useGroups && g < bmwGroups.groupCount(); g++) {
+    if (bmwGroups.tier(g) == BMW_EVERY_PASS || g == turn.group) {
+      static BmwExchange x; // too big for the task stack
+      groupRead[g] = true;
+      result.attempted++;
+      result.good += bmwGroups.read(g, Serial1, x, bmwGapMs, BMW_LOG_TIMEOUT_MS);
+    }
+  }
+
   for (uint8_t i = 0; i < list.count; i++) {
     const PidCatalogEntry *entry = list.pids[i];
+    const uint8_t group = useGroups ? bmwGroups.groupOf(entry) : BmwGroups::NONE;
     bool fresh = false;
 
     if (isAnalogPid(entry)) {
@@ -869,7 +957,16 @@ PassResult pollOnce(uint32_t passIndex) {
       lastValue[i] = analogValue(entry, lambdaMilliVolts);
       lastValid[i] = true;
       fresh = true;
-    } else if (entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
+    } else if (group != BmwGroups::NONE) {
+      if (groupRead[group]) {
+        fresh = true;
+        lastValid[i] = bmwGroups.value(entry, lastValue[i]);
+      }
+    } else if (entry->block == BMW_OWN_BLOCK) {
+      lastValid[i] = false; // only a group has it
+    } else if (useGroups ? entry->block == turn.block ||
+                               bmwBlockTier(list, entry->block) == BMW_EVERY_PASS
+                         : entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
       const uint8_t before = bmw.count;
       const BmwPass::Block &b = readBmwBlock(bmw, entry->block);
       if (bmw.count != before) { // count each request once, not each value
@@ -878,7 +975,7 @@ PassResult pollOnce(uint32_t passIndex) {
       }
       fresh = true;
       lastValid[i] = b.ok && bmwDecode(entry, b.payload, b.len, lastValue[i]);
-    } else if (list.slot[i] == EVERY_PASS || list.slot[i] == slot) {
+    } else if (!entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
       // The UART read blocks in FreeRTOS while waiting for the ECU, so no extra yield is needed.
       result.attempted++;
       fresh = true;
@@ -1003,7 +1100,7 @@ void enterMode(AppMode mode) {
     s.bmw = {};
   });
   static const char *const NAMES[] = {"logging", "code scan", "BMW test", "BMW logging",
-                                      "send logs"};
+                                      "Wi-Fi link"};
   Serial.printf("Mode: %s\n", NAMES[(uint8_t)mode]);
 }
 
@@ -1140,75 +1237,58 @@ private:
   bool ok_ = true;
 };
 
-// Asks the ECU to identify itself, reads every known data block, then measures how fast the most
-// wanted blocks can be read. Saves the raw messages. Stops early if the user leaves the mode.
-// Reads the main blocks over and over and reports how long it took.
-void bmwSpeedTest(BmwReport &file, BmwExchange &x, const char *name) {
-  uint16_t good = 0, asked = 0;
-  const uint32_t start = millis();
-  for (uint8_t i = 0; i < BMW_SPEED_ROUNDS * sizeof(BMW_SPEED_BLOCKS); i++) {
-    const uint8_t read[] = {KWP_READ_BLOCK, BMW_SPEED_BLOCKS[i % sizeof(BMW_SPEED_BLOCKS)]};
-    bmwExchange(Serial1, read, sizeof(read), BMW_FAST_GAP_MS, x);
-    asked++;
-    good += x.result == BmwResult::Ok;
-    if (asked - good >= BMW_SPEED_MAX_FAILURES) {
-      break;
-    }
-  }
-  file.text.printf("Speed, %s: %u of %u reads OK in %lu ms\n", name, good, asked,
-                   (unsigned long)(millis() - start));
-}
-
-// Tries the temporary settings that could make logging faster, in each session. Only runs with the
-// engine off, and always puts the defaults back.
+// Saves the ECU's tables of where each data block's bytes are in memory, then tries the groups that
+// BMW logging would use (see include/bmw_groups.h) with every value. Only runs with the engine off.
 template <typename Publish, typename Left>
-void bmwSettingsTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
+void bmwGroupTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
   auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
     bmwExchange(Serial1, request.begin(), request.size(), BMW_REQUEST_GAP_MS, x);
     bmwPrintExchange(file.text, name, x);
-    bmwPrintExchange(Serial, name, x);
     return x.result == BmwResult::Ok;
   };
-  auto readTiming = [&](const char *name, BmwTiming which, uint8_t *values) {
-    if (!ask(name, {KWP_TIMING, which}) || x.rxLen != 7 + BMW_TIMING_VALUES) {
-      return false;
-    }
-    memcpy(values, x.rx + 6, BMW_TIMING_VALUES);
-    return true;
-  };
 
-  file.text.println("\nSettings test, engine off");
-  for (uint8_t session : BMW_SESSIONS) {
-    const bool engineOff = ask("Engine check", {KWP_READ_BLOCK, 0x18}) && !x.rx[8] && !x.rx[9];
-    if (left() || !engineOff) {
-      break;
+  file.text.println("\nAddress tables, each read through the block before it");
+  ask("Open session", {KWP_OPEN_SESSION, BMW_STANDARD_SESSION});
+  for (uint8_t i = 0; i < BMW_BLOCK_COUNT && !left(); i++) {
+    ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+    if (ask("Table", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, BMW_TABLE_BYTES,
+                      BMW_BLOCKS[i].id, 0})) {
+      ask("Read", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
     }
-    if (ask(session == 0x81 ? "Open standard session" : "Open development session",
-            {KWP_OPEN_SESSION, session})) {
-      bmwSpeedTest(file, x, "default timing");
-
-      // A list of our own, holding the two bytes that seem to be MAP.
-      if (ask("Define own block", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, 0x03, 1, 2, 0x00, 0xC9, 0xB8})) {
-        ask("Read own block", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
-        ask("Clear own block", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, 0x04});
-      }
-
-      uint8_t limits[BMW_TIMING_VALUES], used[BMW_TIMING_VALUES];
-      const bool known = readTiming("Timing limits", TIMING_LIMITS, limits) &&
-                         readTiming("Timing in use", TIMING_IN_USE, used);
-      if (known && limits[0] < used[0]) {
-        // Only the wait changes, and only to a value the ECU says it allows.
-        ask("Set shortest wait", {KWP_TIMING, TIMING_SET, limits[0], used[1], used[2], used[3],
-                                  used[4]});
-        bmwSpeedTest(file, x, "shortest wait");
-        ask("Set default timing", {KWP_TIMING, TIMING_DEFAULTS});
-      }
-      ask("Close session", {KWP_CLOSE_SESSION});
-    }
+    file.saveIfBig();
     t.step++;
     publish();
   }
-  bmwSpeedTest(file, x, "after the settings test");
+  ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+  ask("Close session", {KWP_CLOSE_SESSION});
+  if (left()) {
+    return;
+  }
+
+  const PidCatalogEntry *all[BMW_CATALOG_SIZE];
+  for (uint8_t i = 0; i < BMW_CATALOG_SIZE; i++) {
+    all[i] = &BMW_CATALOG[i];
+  }
+  bmwGroups.plan(all, BMW_CATALOG_SIZE, bmwTierOf);
+  bmwGroups.start(Serial1, x);
+  file.text.println();
+  bmwGroups.describe(file.text);
+  uint16_t good = 0, asked = 0;
+  const uint32_t start = millis();
+  for (uint8_t i = 0; i < BMW_GROUP_TEST_PASSES && bmwGroups.active(); i++) {
+    for (uint8_t g = 0; g < bmwGroups.groupCount(); g++) {
+      if (bmwGroups.tier(g) == BMW_EVERY_PASS) {
+        asked++;
+        good += bmwGroups.read(g, Serial1, x, BMW_FAST_GAP_MS, BMW_REPLY_TIMEOUT_MS);
+      }
+    }
+  }
+  file.text.printf("Speed: %u of %u reads OK in %lu ms, %u passes\n", good, asked,
+                   (unsigned long)(millis() - start), BMW_GROUP_TEST_PASSES);
+  if (bmwGroups.usesList()) {
+    bmwGroups.stop(Serial1, x);
+  }
+  t.step++;
 }
 
 // One read of the memory test, added to the report with its time.
@@ -1260,6 +1340,9 @@ void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish pub
   t.revs = false;
 }
 
+// Asks the ECU to identify itself and reads every known data block. Then, with the engine off, it
+// tests the fast way to read; with the engine running, it compares memory with the blocks. Saves the
+// raw messages. Stops early if the user leaves the mode.
 void runBmwTest() {
   static BmwExchange x; // too big for the task stack
   BmwReport file;
@@ -1313,8 +1396,9 @@ void runBmwTest() {
     t.steps += BMW_MEMORY_ROUNDS;
     bmwMemoryTest(file, x, t, publish, left);
   } else if (t.blocks && !left()) {
-    t.steps += sizeof(BMW_SESSIONS);
-    bmwSettingsTest(file, x, t, publish, left);
+    t.steps += BMW_BLOCK_COUNT + 1;
+    publish();
+    bmwGroupTest(file, x, t, publish, left);
   }
   if (left()) {
     if (file.fileName()[0]) {
@@ -1357,14 +1441,39 @@ void bmwTestMode() {
 // Leaves the K-line alone until the user picks another mode. The ECU drops the link meanwhile, so
 // it must be set up again after.
 void waitWhileSendingLogs() {
-  enterMode(AppMode::SendLogs);
+  enterMode(AppMode::WifiLink);
   updateShared([](SharedState &s) { s.link = LinkState::Connecting; });
-  while (appMode == AppMode::SendLogs) {
+  while (appMode == AppMode::WifiLink) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
-// Logs values from the ECU's BMW data blocks until the user picks another mode.
+// Prints how BMW logging reads the values, and keeps it on the card for later questions.
+void reportBmwGroups() {
+  bmwGroups.describe(Serial);
+  SdLock lock;
+  if (!snapshot().sdMounted) {
+    return;
+  }
+  File f = SD.open(BMW_GROUPS_FILENAME, FILE_WRITE);
+  if (f) {
+    bmwGroups.describe(f);
+    f.close();
+  }
+}
+
+// Groups the chosen parameters. If that fails, logging goes on with data blocks.
+void startBmwGroups(BmwExchange &x) {
+  {
+    ParamLock lock;
+    bmwGroupsStale = false;
+    bmwGroups.plan(bmwParams.pids, bmwParams.count, bmwTierOf);
+  }
+  bmwGroups.start(Serial1, x);
+  reportBmwGroups();
+}
+
+// Logs BMW values from the engine ECU until the user picks another mode.
 void bmwLogMode() {
   static BmwExchange x; // too big for the task stack
   enterMode(AppMode::BmwLog);
@@ -1386,14 +1495,26 @@ void bmwLogMode() {
       continue;
     }
     Serial.println("BMW: link ESTABLISHED");
+    startBmwGroups(x);
     updateShared([](SharedState &s) { s.link = LinkState::Ok; });
 
     memset(lastValid, 0, sizeof(lastValid));
     uint8_t badPasses = 0;
     uint32_t passIndex = 0;
     RateMeter rate;
+    uint8_t restarts = 0;
+    bool grouped = bmwGroups.active();
     while (appMode == AppMode::BmwLog && badPasses < MAX_BAD_PASSES) {
       applyLoggingRequest();
+      const bool dropped = grouped && !bmwGroups.active(); // for example if the key was turned
+      if (bmwGroupsStale || (dropped && restarts < BMW_MAX_RESTARTS)) {
+        restarts += dropped;
+        startBmwGroups(x);
+      } else if (bmwGroups.needsRunningCheck() && !snapshot().logging) { // it would leave a gap
+        bmwGroups.check(Serial1, x);
+        reportBmwGroups();
+      }
+      grouped = bmwGroups.active();
       PassResult r = pollOnce(passIndex++);
       badPasses = r.attempted > 0 && r.good == 0 ? badPasses + 1 : 0;
       vTaskDelay(1); // lets the idle task run (watchdog)
@@ -1402,6 +1523,9 @@ void bmwLogMode() {
     if (badPasses >= MAX_BAD_PASSES) {
       handleLinkLost();
     }
+  }
+  if (bmwGroups.usesList()) {
+    bmwGroups.stop(Serial1, x);
   }
   applyLoggingRequest(); // closes a log that was open when the mode changed
 }
@@ -1421,7 +1545,7 @@ void loggerTask(void *) {
       bmwLogMode();
       continue;
     }
-    if (wanted == AppMode::SendLogs) {
+    if (wanted == AppMode::WifiLink) {
       waitWhileSendingLogs();
       continue;
     }
@@ -1539,7 +1663,7 @@ void sdMonitorTask(void *) {
   }
 }
 
-// ------------------------------------------------------------- send logs ----
+// ------------------------------------------------------------- Wi-Fi link ---
 
 // Returns this unit's Wi-Fi password, making one up the first time. Wi-Fi must be on already:
 // the radio is what makes esp_random() truly random.
@@ -1582,7 +1706,7 @@ FirmwareUpdateHooks firmwareHooks() {
     updateShared([](SharedState &s) { s.transfer.update.percent = 0; });
     return true;
   };
-  hooks.allowed = [] { return appMode == AppMode::SendLogs; };
+  hooks.allowed = [] { return appMode == AppMode::WifiLink; };
   hooks.onProgress = [](uint8_t percent) {
     updateShared([&](SharedState &s) { s.transfer.update.percent = percent; });
   };
@@ -1609,7 +1733,7 @@ bool startTransfer() {
   LogServerHooks hooks = {};
   hooks.cardMutex = sdMutex;
   hooks.cardReady = [] {
-    return appMode == AppMode::SendLogs && !logFile && snapshot().sdMounted;
+    return appMode == AppMode::WifiLink && !logFile && snapshot().sdMounted;
   };
   hooks.onSend = [](const char *fileName, SendState state) {
     if (state != SendState::Sending) {
@@ -1720,7 +1844,7 @@ void transferTask(void *) {
   bool on = false;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(50));
-    bool wanted = appMode == AppMode::SendLogs;
+    bool wanted = appMode == AppMode::WifiLink;
     if (wanted && !on) {
       on = true;
       if (!startTransfer()) {
@@ -1766,15 +1890,19 @@ constexpr int16_t MENU_ITEM_Y = BODY_Y + 4;
 constexpr int16_t MENU_ITEM_H = 41;
 constexpr int16_t MENU_ITEM_PITCH = 44;
 
-// Parameter picker: a grid of catalog entries, in pages if they do not all fit.
+// Parameter picker: a titled grid of catalog entries, in the pages listed with the catalog.
 constexpr uint8_t PICK_COLS = 3;
 constexpr uint8_t PICK_ROWS = 6;
-constexpr int16_t PICK_Y = STATUS_H + 2;
+constexpr int16_t PICK_TITLE_H = 18;
+constexpr int16_t PICK_Y = STATUS_H + 2 + PICK_TITLE_H;
 constexpr int16_t PICK_W = SCREEN_W / PICK_COLS;
-constexpr int16_t PICK_H = 35;
+constexpr int16_t PICK_H = 32;
 constexpr uint8_t PICK_PER_PAGE = PICK_COLS * PICK_ROWS;
 static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS && BMW_CATALOG_SIZE <= MAX_LOG_PARAMS,
               "every parameter must be loggable at once");
+static_assert(pagesHold(PID_PAGES, PID_CATALOG_SIZE, PICK_PER_PAGE) &&
+                  pagesHold(BMW_PAGES, BMW_CATALOG_SIZE, PICK_PER_PAGE),
+              "the picker's pages must list every parameter once, without overfilling a page");
 static_assert(MENU_ITEM_Y + 5 * MENU_ITEM_PITCH + MENU_ITEM_H <= 320, "menu is too tall");
 static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlaps the buttons");
 
@@ -1782,7 +1910,7 @@ static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlap
 constexpr int16_t CODES_GRID_Y = 100;
 constexpr uint8_t CODES_PER_PAGE = 8;
 
-// Send logs: a heading, a QR code, and two lines of text.
+// Wi-Fi link: a heading, a QR code, and two lines of text.
 constexpr int16_t QR_SIZE = 116; // 4 pixels per module for up to 53 characters
 constexpr int16_t QR_MARGIN = 16; // scanners need 4 white modules around the code
 constexpr int16_t QR_Y = 74;
@@ -1811,7 +1939,7 @@ void drawStatus(const SharedState &s) {
 
   const char *linkText = "CONNECTING...";
   uint16_t linkColor = C_WARN;
-  if (appMode == AppMode::SendLogs) {
+  if (appMode == AppMode::WifiLink) {
     linkText = "PAUSED";
     linkColor = C_DIM;
   } else if (s.link == LinkState::Ok) {
@@ -1921,11 +2049,11 @@ void drawMenu(bool logging) {
                : isBmwMode(mode) ? "Choose what BMW logging logs"
                                  : "Choose what is logged",
                logging ? C_BTN_DISABLED : C_BTN_MENU);
-  const bool sending = mode == AppMode::SendLogs;
-  drawMenuItem(4, "SEND LOGS",
+  const bool sending = mode == AppMode::WifiLink;
+  drawMenuItem(4, "WIFI LINK",
                sending   ? "Current mode"
                : logging ? "Stop logging first"
-                         : "To a phone, over Wi-Fi",
+                         : "Logs and updates by phone",
                sending   ? C_BTN_OFF
                : logging ? C_BTN_DISABLED
                          : C_BTN_MENU);
@@ -1957,11 +2085,18 @@ void openParamPicker() {
   screen = Screen::Params;
 }
 
-uint8_t pickPageCount() { return (pickList->catalogSize + PICK_PER_PAGE - 1) / PICK_PER_PAGE; }
+// Catalog index of the first parameter on the page being shown.
+uint8_t pickPageStart() {
+  uint8_t start = 0;
+  for (uint8_t i = 0; i < pickPage; i++) {
+    start += pickList->pages[i].count;
+  }
+  return start;
+}
 
 // SAVE, CANCEL and, if there is more than one page, a button for the next page.
 void drawPickerButtons() {
-  const uint8_t pages = pickPageCount();
+  const uint8_t pages = pickList->pageCount;
   char next[12];
   snprintf(next, sizeof(next), "%u/%u >", pickPage + 1, pages);
   const char *const labels[] = {"SAVE", "CANCEL", next};
@@ -1980,13 +2115,18 @@ void drawPickerButtons() {
 }
 
 void drawParamPicker() {
+  const PickPage &page = pickList->pages[pickPage];
+  const uint8_t start = pickPageStart();
   lcd.setFont(&fonts::Font2);
   lcd.setTextDatum(lgfx::middle_center);
+  lcd.fillRect(0, PICK_Y - PICK_TITLE_H, SCREEN_W, PICK_TITLE_H, C_BG);
+  lcd.setTextColor(C_TEXT);
+  lcd.drawString(page.title, SCREEN_W / 2, PICK_Y - PICK_TITLE_H / 2);
   for (uint8_t cell = 0; cell < PICK_PER_PAGE; cell++) {
-    const uint8_t i = pickPage * PICK_PER_PAGE + cell;
+    const uint8_t i = start + cell;
     int16_t x = (cell % PICK_COLS) * PICK_W;
     int16_t y = PICK_Y + (cell / PICK_COLS) * PICK_H;
-    if (i >= pickList->catalogSize) {
+    if (cell >= page.count) {
       lcd.fillRect(x, y, PICK_W, PICK_H, C_BG); // left over from a fuller page
       continue;
     }
@@ -2020,6 +2160,7 @@ void applyPickedParams() {
   memcpy(pickList->pids, next, count * sizeof(next[0]));
   pickList->count = count;
   buildPollSchedule(*pickList);
+  bmwGroupsStale = true;
   memset(lastValid, 0, sizeof(lastValid)); // readings belong to the old positions
   updateShared([](SharedState &s) { memset(s.valid, 0, sizeof(s.valid)); });
 }
@@ -2416,7 +2557,7 @@ void renderIfChanged() {
     renderCodes(s);
   } else if (mode == AppMode::BmwTest) {
     renderBmwTest(s);
-  } else if (mode == AppMode::SendLogs) {
+  } else if (mode == AppMode::WifiLink) {
     renderTransfer(s);
   } else {
     renderLogging(s);
@@ -2569,7 +2710,7 @@ void handleTap(int32_t x, int32_t y) {
     }
     return;
   }
-  if (appMode == AppMode::SendLogs && s.transfer.update.state == UpdateState::Installing) {
+  if (appMode == AppMode::WifiLink && s.transfer.update.state == UpdateState::Installing) {
     return;
   }
 
@@ -2601,11 +2742,11 @@ void handleTap(int32_t x, int32_t y) {
       }
       break;
     case 4:
-      if (appMode == AppMode::SendLogs) {
+      if (appMode == AppMode::WifiLink) {
         screen = Screen::Mode;
       } else if (!loggingActive(snapshot())) {
         modeBeforeSending = appMode;
-        selectMode(AppMode::SendLogs);
+        selectMode(AppMode::WifiLink);
       }
       break;
     case 5:
@@ -2614,7 +2755,7 @@ void handleTap(int32_t x, int32_t y) {
     }
   } else if (screen == Screen::Params) {
     if (onButton) {
-      const uint8_t pages = pickPageCount();
+      const uint8_t pages = pickList->pageCount;
       const uint8_t button = x / (SCREEN_W / (pages > 1 ? 3 : 2));
       if (button == 1) {
         screen = Screen::Mode;
@@ -2625,10 +2766,11 @@ void handleTap(int32_t x, int32_t y) {
         saveParamPicker();
       }
     } else if (y >= PICK_Y && y < PICK_Y + PICK_ROWS * PICK_H) {
-      uint8_t i = pickPage * PICK_PER_PAGE + (y - PICK_Y) / PICK_H * PICK_COLS +
-                  min<int32_t>(x / PICK_W, PICK_COLS - 1);
-      if (i < pickList->catalogSize) {
-        picked[i] = !picked[i];
+      const uint8_t cell =
+          (y - PICK_Y) / PICK_H * PICK_COLS + min<int32_t>(x / PICK_W, PICK_COLS - 1);
+      if (cell < pickList->pages[pickPage].count) {
+        bool &p = picked[pickPageStart() + cell];
+        p = !p;
         pickRevision++;
       }
     }
@@ -2657,7 +2799,7 @@ void handleTap(int32_t x, int32_t y) {
     if (onButton && s.bmw.state == BmwState::Done) {
       bmwTestRequested = true;
     }
-  } else if (appMode == AppMode::SendLogs) {
+  } else if (appMode == AppMode::WifiLink) {
     if (onButton && s.transfer.update.state == UpdateState::Ready) {
       if (!leftHalf) {
         claimUpdate({UpdateState::Ready}, UpdateState::None);
@@ -2703,10 +2845,10 @@ constexpr Rgb LED_YELLOW = {255, 200, 0}; // no SD card
 constexpr Rgb LED_AMBER = {255, 60, 0};   // armed: K-line up, logging not started
 constexpr Rgb LED_GREEN = {0, 255, 0};    // logging
 constexpr Rgb LED_BLUE = {0, 0, 255};     // code scan or BMW test, ECU answering
-constexpr Rgb LED_CYAN = {0, 255, 255};   // send-logs mode
+constexpr Rgb LED_CYAN = {0, 255, 255};   // Wi-Fi link mode
 
 Rgb indicatorColor(const SharedState &s) {
-  if (appMode == AppMode::SendLogs) {
+  if (appMode == AppMode::WifiLink) {
     return LED_CYAN;
   }
   if (s.link != LinkState::Ok) {
