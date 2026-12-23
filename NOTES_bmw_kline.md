@@ -85,7 +85,7 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | 0x18 | 9 | Calculated load | 0.39215686 | 0 | % | ISTA |
 | 0x13 | 0, 1 | Coolant, intake air temperature | 0.75 | -48 | deg C | ISTA |
 | 0x13 | 2-3 | Manifold pressure (MAP) | 0.036621653 | 0 | hPa | ISTA |
-| 0x13 | 4-5 | Pressure before the throttle (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
+| 0x13 | 4-5 | Pressure between throttle and supercharger (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
 | 0x17 | 0-1 | Short term fuel trim (signed) | 0.001525902 | 0 | % | ISTA |
 
 - **ISTA** = matches the value ISTA showed. Block 0x14, air mass, injection time and
@@ -105,6 +105,23 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 - A read takes its time on the wire (1.15 ms a byte, both ways) plus about 36 ms, which is the ECU
   waiting before it answers. With no gap, the default list (five blocks, two more on every tenth row)
   should take about 360 ms: 2.7 rows a second.
+
+### Three states on the car (2026-12-23)
+Hot idle, about 2,000 rpm with no load, and ignition on with the engine off. No damaged replies.
+
+- Engine off, MAP and MAP_UP both read 101.4 kPa, which is plain air pressure. That confirms their
+  scale and that they are absolute. The EDIABAS file calls MAP_UP "before the throttle", but it reads
+  36.6 kPa at idle, so it sits after the throttle, before the supercharger.
+- Engine off, air mass (2.75 kg/h), knock voltage and energy, ignition angles and the MAP set points
+  do not mean anything. The throttle rests at about 8 deg.
+- Block 0x17 holds each long term trim twice: the stored value (bytes 4-5 additive, 8-9
+  multiplicative) and the one applied now (6-7 and 10-11). The additive trim is applied at idle and
+  the multiplicative one off idle, so the multiplicative one reads 0 at idle.
+- Trims: at hot idle +2.6% average short term and -0.116 ms. At 2,195 rpm -3.3% and -6.0%, so the ECU
+  is taking out about 9% there. The +11% of 2026-12-22 came with 64 deg C intake air.
+- A/C pressure read 0.9 bar every time, engine off included, from a sensor voltage of 0.40 V. ISTA shows
+  the same. A charged system at rest should read several bar.
+- The closed loop flag was 1 with the engine running and 0 with it off.
 
 ### Next steps
 1. Check speed (block 0x18 byte 1) while driving.

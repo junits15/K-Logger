@@ -30,7 +30,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"Purge", 0, 1, 0x18, 8, false, 0.39215686f, 0.0f, 1},    // %, probably the tank vent valve
     {"Cool", 0, 1, 0x13, 0, false, 0.75f, -48.0f, 1},         // degC
     {"IAT", 0, 1, 0x13, 1, false, 0.75f, -48.0f, 1},          // degC
-    {"MAPup", 0, 2, 0x13, 4, false, 0.0036621653f, 0.0f, 1},  // kPa, the ECU's "upstream" sensor
+    {"MAPup", 0, 2, 0x13, 4, false, 0.0036621653f, 0.0f, 1},  // kPa, between throttle and charger
     {"ThrDeg", 0, 2, 0x13, 10, false, 0.001823f, 0.0f, 2},    // throttle sensor 1, degrees
     {"Pedal", 0, 1, 0x13, 17, false, 0.39215686f, 0.0f, 1},   // %
     {"O2pre", 0, 2, 0x13, 18, false, 0.004887586f, 0.0f, 3},  // V, before the cat
@@ -40,8 +40,8 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"ThrSet", 0, 2, 0x16, 6, false, 0.001823f, 0.0f, 2},
     {"STFT1", 0, 2, 0x17, 0, true, 0.001525902f, 0.0f, 1},    // %
     {"STFTavg", 0, 2, 0x17, 2, true, 0.001525902f, 0.0f, 1},  // %
-    {"LTFTadd", 0, 2, 0x17, 6, true, 0.004f, 0.0f, 3},        // ms
-    {"LTFTmul", 0, 2, 0x17, 10, true, 0.001525902f, 0.0f, 1}, // %
+    {"LTFTadd", 0, 2, 0x17, 6, true, 0.004f, 0.0f, 3},        // ms, 0 off idle
+    {"LTFTmul", 0, 2, 0x17, 10, true, 0.001525902f, 0.0f, 1}, // %, 0 at idle
     {"Altern", 0, 2, 0x11, 5, false, 0.001525902f, 0.0f, 1},  // % alternator load
     {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02},    // 1 = O2 control on. UNVERIFIED
     {"IdleSet", 0, 2, 0x16, 20, false, 1.0f, 0.0f, 0},        // rpm
