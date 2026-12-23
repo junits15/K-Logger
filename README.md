@@ -2,12 +2,15 @@
 
 A standalone OBD-II data logger for cars that use the ISO 9141-2 K-line. It runs on a
 JC2432W328C board ("Cheap Yellow Display": ESP32, 2.8" ST7789 touchscreen, microSD) and does
-four things:
+six things:
 
 - polls engine parameters over the K-line
 - reads an external wideband lambda sensor through the ADC
+- on a BMW/MINI with the Siemens EMS2000 ECU, reads the engine's own data, such as air mass,
+  injection time and knock
 - shows live values on screen and logs them to CSV on the SD card
 - reads and clears diagnostic trouble codes
+- sends its log files to a phone over Wi-Fi
 
 ## Hardware
 
@@ -37,6 +40,13 @@ pio run -t upload
 pio device monitor
 ```
 
+The version shown on the logger is the git commit it was built from, with `-dirty` added if there were
+uncommitted changes. After the first USB flash, updates can also
+[come from a phone](#updating-the-firmware-from-a-phone).
+
+To flash ready-made files with esptool, write `bootloader.bin` at `0x1000`, `partitions.bin` at
+`0x8000`, `boot_app0.bin` at `0xe000` and `firmware.bin` at `0x10000`. Always write all four.
+
 The serial monitor runs at 115200 baud and reports the SD card state, the config,
 K-line init and link status, and passes per second.
 
@@ -51,15 +61,38 @@ the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging and code scanning, or to choose the
-logged parameters. The unit always
-boots into logging mode. Switching to code scanning stops and closes the current log.
+Tap **MENU** at the top right to switch between logging, BMW logging, code scanning and the BMW
+test, to choose the logged parameters, or to send logs to a phone. The unit starts in the
+logging mode used last, normal or BMW, and remembers it without power. The other modes are never
+started into. Switching to another mode stops and closes the current log.
+
+### BMW logging mode
+
+Works like normal logging, with its own parameter list, but reads the engine ECU over BMW's own
+protocol on the same wiring. It takes about 6 seconds to connect, because the ECU has to end its
+OBD session first. It only reads; it changes nothing in the ECU. Made for a 2006 R53.
+The decoding matches BMW's ISTA software in every reading of a capture from that car.
+
+The ECU sends values in blocks, so the rate depends on how many blocks are read, not how many
+values. The default list reads five blocks every pass: engine speed, manifold pressure, air mass,
+injection time, knock and ignition angles all come with them. Each block
+takes about 70 ms on the car, half of it the ECU's own waiting time, so expect about 2.75 rows
+a second. Leaving out everything that needs a block (see
+[include/bmw_params.h](include/bmw_params.h)) makes it faster.
+
+- **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
+- **KnockCor** is the ignition correction for knock. Negative means timing was pulled.
+- **KnockLvl** is the background noise level, not a count of knocks.
+- **ClLoop** is 1 when the ECU corrects the fuelling from its O2 sensor (closed loop).
+- **Speed** is unverified.
+- **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
 
 ### Choosing parameters on the device
 
 Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on (green) or off, then **SAVE**. The
 change applies right away and is saved to `KCONFIG.TXT`. Parameters already in the list keep their
-order, and new ones go at the end; the first 12 are shown on screen. Stop logging first: the
+order, and new ones go at the end. In BMW logging mode this edits the BMW list, and a third button
+at the bottom turns the page; the first 12 are shown on screen. Stop logging first: the
 columns of an open log cannot change. If there is no card, the choice lasts until power-off.
 
 ### Code scan mode
@@ -74,6 +107,65 @@ back afterwards, so what you see is what the ECU still holds.
 
 "READ FAILED" means the ECU did not answer. It is never shown as "NO CODES".
 
+### BMW test mode
+
+Finds out what the engine ECU answers over BMW's own diagnostic protocol, and looks for faster ways
+to read it. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
+itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
+identification and reads each known data block. What comes next depends on the engine:
+
+- **Engine off:** tries temporary communication settings: a diagnostic session, a shorter wait before
+  each reply, and a list of values to send together. It puts the defaults back at the end, and
+  turning the ignition off clears them too. This takes about 25 seconds.
+- **Engine running:** the screen says **CHANGE THE REVS**. Move them slowly between idle and 3,000 rpm
+  until it is done, about 40 seconds. It compares places in the ECU's memory with the known values.
+
+Nothing is written, cleared or programmed in the ECU. The raw messages are saved to `BMW_0.TXT`,
+`BMW_1.TXT` and so on. **RUN AGAIN** makes another file.
+
+"NO ANSWER" means the ECU did not reply. Check that the ignition is on.
+
+### Sending logs to a phone
+
+The logger makes its own Wi-Fi network, so this works anywhere, without an app or internet. It
+does not need the car either, only power for the board.
+
+1. Stop logging, then tap **MENU** and **SEND LOGS**.
+2. Scan the code on the screen with the phone's camera to join the logger's Wi-Fi. The name and
+   password are also shown, to type in by hand.
+3. The screen then shows a second code. Scan it to open the page, or type the address shown.
+4. Tap a file to download it, or **Download all** to get every file in one ZIP. The newest log is
+   at the top.
+5. Tap **DONE**. This turns Wi-Fi off, goes back to the mode you were in and reconnects to the car.
+
+The phone may say that this network has no internet. Stay connected until the files are saved.
+"NOT SENT" on the logger means that a download was cut short: delete that file and download it again.
+
+The page lists the `.CSV` and `.TXT` files in the top folder of the card. It cannot change or delete
+them.
+Each unit makes up its own password once and keeps it, so a phone only has to join the first time.
+The K-line is paused in this mode, and Wi-Fi is off in all others.
+
+### Updating the firmware from a phone
+
+Needs only a `firmware.bin` built from this version or later. No card or car is needed.
+
+1. Save the file on the phone. On an iPhone, put it in Files.
+2. Open the page as for sending logs, up to step 3. Use the phone's normal browser.
+3. Tap **Update firmware** and pick the file. The logger shows the progress.
+4. The logger then shows the new and the current version. Tap **INSTALL**. It restarts.
+5. Keep the power on for the 10 seconds that it says "CHECKING UPDATE". "UPDATED" means it is done.
+
+Settings, the Wi-Fi password and the files on the card are kept.
+
+The flash has two firmware slots, and an update goes into the one not in use. If the upload is cut
+short or the file is wrong or damaged, the logger says "NOT UPDATED" and keeps what it has. If the
+new version crashes, loses power or cannot start Wi-Fi during the check, the next restart goes back
+to the old version and says "UPDATE FAILED".
+
+A USB flash is still needed to change the partition table, to go back to a version from before this
+feature, or if a new version passes the check but its update page does not work.
+
 ### Status LED
 
 | Colour | Meaning |
@@ -82,7 +174,8 @@ back afterwards, so what you see is what the ECU still holds.
 | Yellow | K-line is up, but there is no SD card or the last write failed |
 | Amber | Ready: K-line and SD card are up, logging not started |
 | Green | Logging |
-| Blue | Code scan mode, K-line is up |
+| Blue | Code scan or BMW test mode, and the ECU is answering |
+| Cyan | Send-logs mode |
 
 ## Configuration
 
@@ -90,7 +183,7 @@ back afterwards, so what you see is what the ECU still holds.
 
 On first boot with a card inserted, the logger writes `KCONFIG.TXT` to the card. The file lists
 every available parameter in its comments. List the parameters to log under `[LOG]`, one per
-line, up to 20:
+line:
 
 ```
 [LOG]
@@ -112,6 +205,8 @@ Available parameters:
 
 - **K-line:** `FuelSys`, `Load`, `Cool`, `STFT1`, `LTFT1`, `STFT2`, `LTFT2`, `MAP`, `RPM`, `Speed`,
   `Timing`, `IAT`, `MAF`, `Throttle`
+- **BMW logging:** under `[BMW]` instead of `[LOG]`, with its own names, listed in
+  [include/bmw_params.h](include/bmw_params.h). Without a `[BMW]` section the built-in list is used.
 - **Analog (GPIO35):** `LAMBDA_V` (sensor volts), `LAMBDA`, `AFR`
 
 `FuelSys` is the fuel system status, logged as a code: 1 = open loop (warming up), 2 = closed loop,
@@ -119,7 +214,7 @@ Available parameters:
 trims are only meaningful in closed loop.
 
 The logger only changes an existing `KCONFIG.TXT` when you save parameters on the device, and then
-only the entries under `[LOG]`. To get the default list back, delete the
+only the entries of the list you edited. To get the default list back, delete the
 file and reboot. With no card, the logger uses the built-in defaults.
 
 ### Supported PIDs: `PIDS.TXT`
@@ -142,6 +237,7 @@ Everything else you are likely to change is in the **USER SETTINGS** block at th
 - **Lambda:** the divider ratio, the voltage-to-lambda calibration table for your wideband
   controller, and the stoichiometric AFR (14.70 for gasoline).
 - **Screen:** decimal places shown, backlight and LED brightness.
+- **Wi-Fi:** the name of the logger's network.
 - **SD:** flush interval (the most data lost on a power cut), file name prefix, and SPI speed.
 
 To add a new Mode 01 PID, add a row to `PID_CATALOG` in [include/pids.h](include/pids.h) and
@@ -166,7 +262,7 @@ millis,RPM,Timing,Throttle,MAP,LAMBDA_V,LAMBDA,AFR,Load,STFT1,LTFT1,Speed,Cool
 ## How it works
 
 - **Core 0** runs the logger task (K-line polling and SD writes) and an SD monitor task that
-  detects card removal and insertion.
+  detects card removal and insertion. A third task turns Wi-Fi and the web server on and off.
 - **Core 1** runs the Arduino loop: display, touch and the status LED.
 - The two sides share only a small snapshot behind a spinlock, plus the mode and the
   requests made with the touch buttons.

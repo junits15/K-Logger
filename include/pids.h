@@ -13,6 +13,15 @@ struct PidCatalogEntry {
   const char *name;
   uint8_t pid;
   uint8_t len; // response payload size in bytes (1 or 2); 0 = analog input, not a K-line PID
+
+  // Only for BMW logging (see bmw_params.h). block 0 means a standard PID or an analog input.
+  uint8_t block = 0;
+  uint8_t first = 0; // first byte in the block's payload
+  bool isSigned = false;
+  float factor = 0;
+  float offset = 0;
+  uint8_t decimals = 0; // kept in the log; the screen shows one fewer
+  uint8_t mask = 0;     // set for on/off flags
 };
 
 // Pseudo-PIDs for the external lambda sensor, measured on GPIO35 (see board.h), not the K-line.
@@ -34,10 +43,11 @@ constexpr PidCatalogEntry PID_CATALOG[] = {
 constexpr uint8_t PID_CATALOG_SIZE = sizeof(PID_CATALOG) / sizeof(PID_CATALOG[0]);
 
 // Case-insensitive lookup of a parameter name.
-inline const PidCatalogEntry *findPidInCatalog(const char *name) {
-  for (uint8_t i = 0; i < PID_CATALOG_SIZE; i++) {
-    if (strcasecmp(name, PID_CATALOG[i].name) == 0) {
-      return &PID_CATALOG[i];
+inline const PidCatalogEntry *findInCatalog(const PidCatalogEntry *catalog, uint8_t size,
+                                            const char *name) {
+  for (uint8_t i = 0; i < size; i++) {
+    if (strcasecmp(name, catalog[i].name) == 0) {
+      return &catalog[i];
     }
   }
   return nullptr;
@@ -52,6 +62,9 @@ inline bool isAnalogPid(const PidCatalogEntry *entry) { return entry->len == 0; 
 constexpr uint8_t KLINE_VALUE_DECIMALS = 1;
 
 inline uint8_t valueDecimals(const PidCatalogEntry *entry) {
+  if (entry->block) {
+    return entry->decimals;
+  }
   switch (entry->pid) {
   case 0x03: // fuel system status is a code, not a measurement
     return 0;

@@ -49,3 +49,112 @@ Read from the ECU by the logger (`PIDS.TXT`). Mask 0x00 = `BE3EB811`, mask 0x20 
 
 ### Next step for airflow (not started)
 Read BMW's own diagnostic data over K-line (sections 2 and 3), which may include air mass or injection time. This is unconfirmed. Measuring injector pulse width directly is the alternative.
+
+## 5. BMW protocol findings (2026-12-22)
+
+Supersedes the guesses in section 2. Taken from a trace of ISTA talking to this car at idle, plus the
+[EDIABAS file for EMS2K](https://emdzej.github.io/ediabasx-docs-sgbd/sgbd/EMS2K), which lists the
+values and their scaling. The trace is in the project files, not here, because it may hold the VIN.
+
+### Connection
+- Siemens EMS2000 on OBD pin 7, the pin already used. The cluster and body modules are reported to be
+  on pin 8 ([source](https://github.com/jonathan-gtd/EMS2K-R50), written for the R50).
+- 9600 baud. Parity is not in the trace; even is what EDIABAS uses for this connection type.
+- Request `B8 13 F7 <len> <data> <xor>`, reply `B8 F7 13 <len> <data> <xor>` (KWP2000* framing).
+- The ECU is address 0x13 and the tester 0xF7. ISTA got no answer from 0x12, or using tester 0xF1.
+- No wake-up or session start is needed: ISTA goes straight to `1A 80` (identification).
+- `21 <block>` reads a data block. The reply data starts with `61 <block>`, then the payload.
+
+### Data blocks
+Value = raw x factor + offset. Bytes count from the start of the payload, high byte first.
+
+| Block | Bytes | Value | Factor | Offset | Unit | Basis |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0x16 | 0-1 | Air mass (MAF_KGH) | 0.25 | 0 | kg/h | ISTA |
+| 0x19 | 4-5 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms | ISTA |
+| 0x14 | 0-1 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V | ISTA |
+| 0x14 | 2-3 | Knock ignition correction (IGA_CYL_KNK0, signed) | 0.001459144 | 0 | deg | ISTA |
+| 0x14 | 4, 5 | Knock window start, length | 1 | 0 | deg | ISTA |
+| 0x14 | 6-7 | Knock window energy (KNK_EGY_0) | 1 | 0 | - | ISTA |
+| 0x14 | 8 | Knock noise level (KNKS_0) | 1 | 0 | - | ISTA |
+| 0x14 | 9-12 | Ignition angle, cylinders 1, 2, 3, 4 | -0.375 | 72 | deg | ISTA |
+| 0x14 | 13 | Ignition angle set point (IGA_SP) | 0.375 | -23.625 | deg | ISTA |
+| 0x18 | 0 | Battery voltage | 0.11294118 | 0 | V | order |
+| 0x18 | 1 | Vehicle speed | 1 | 0 | km/h | order |
+| 0x18 | 2-3 | Engine speed | 1 | 0 | rpm | ISTA |
+| 0x18 | 9 | Calculated load | 0.39215686 | 0 | % | ISTA |
+| 0x13 | 0, 1 | Coolant, intake air temperature | 0.75 | -48 | deg C | ISTA |
+| 0x13 | 2-3 | Manifold pressure (MAP) | 0.036621653 | 0 | hPa | ISTA |
+| 0x13 | 4-5 | Pressure between throttle and supercharger (MAP_UP) | 0.036621653 | 0 | hPa | ISTA |
+| 0x17 | 0-1 | Short term fuel trim (signed) | 0.001525902 | 0 | % | ISTA |
+
+- **ISTA** = matches the value ISTA showed. Block 0x14, air mass, injection time and
+  engine speed were checked with the engine revved, up to 3070 rpm. The others have only been
+  checked near idle.
+- **order** = ISTA did not show it. Placed by the order in the EDIABAS file, which fits the payload
+  length exactly.
+- A negative knock correction means less advance. It reached -7.47 deg during throttle blips.
+- The ignition set point reads 72 deg (raw 255) for most of the time off idle. Do not treat that as a
+  real angle.
+- There is no air mass meter, so air mass is the ECU's own calculation.
+
+### First run on the car (2026-12-22, warm-up idle)
+- All 28 blocks answered, with no damaged replies. The values are plausible for idle: 741 rpm, MAP
+  40.9 kPa, air mass 9.5 kg/h, injection 1.71 ms, 9 deg on all cylinders, no knock correction.
+- 120 of 120 speed reads worked, with 20, 5 and 0 ms between requests. No gap is needed.
+- A read takes its time on the wire (1.15 ms a byte, both ways) plus about 36 ms, which is the ECU
+  waiting before it answers. With no gap, the default list (five blocks, two more on every tenth row)
+  should take about 360 ms: 2.7 rows a second.
+
+### Three states on the car (2026-12-23)
+Hot idle, about 2,000 rpm with no load, and ignition on with the engine off. No damaged replies.
+
+- Engine off, MAP and MAP_UP both read 101.4 kPa, which is plain air pressure. That confirms their
+  scale and that they are absolute. The EDIABAS file calls MAP_UP "before the throttle", but it reads
+  36.6 kPa at idle, so it sits after the throttle, before the supercharger.
+- Engine off, air mass (2.75 kg/h), knock voltage and energy, ignition angles and the MAP set points
+  do not mean anything. The throttle rests at about 8 deg.
+- Block 0x17 holds each long term trim twice: the stored value (bytes 4-5 additive, 8-9
+  multiplicative) and the one applied now (6-7 and 10-11). The additive trim is applied at idle and
+  the multiplicative one off idle, so the multiplicative one reads 0 at idle.
+- Trims: at hot idle +2.6% average short term and -0.116 ms. At 2,195 rpm -3.3% and -6.0%, so the ECU
+  is taking out about 9% there. The +11% of 2026-12-22 came with 64 deg C intake air.
+- A/C pressure read 0.9 bar every time, engine off included, from a sensor voltage of 0.40 V. ISTA shows
+  the same. A charged system at rest should read several bar.
+
+### ECU memory (2026-12-23)
+Read with service 0x23 (`23 00 <high> <low> <length>`), which needs no session or security access.
+IRAM and XRAM read fully. EXRAM answers from 0xC000 to 0xD7FF and refuses 0xD800 up (code 0x52).
+Values are low byte first. The timing service (0x83) is refused with code 0x80, "not supported in the
+current diagnostic mode".
+
+Places that fit the data blocks at engine off, warm idle and about 2,100 rpm, with the same scaling:
+
+| Address | Bytes | Seems to be |
+| --- | --- | --- |
+| 0xC950, 0xC864, 0xCA70 | 2 | Engine speed |
+| 0xC9B8 | 2 | MAP (the only match) |
+| 0xC9AC, 0xC9AE, 0xC852, 0xC73A | 2 | Air mass |
+| 0xC8DC, 0xCBAC, 0xCBC8 | 2 | Injection time |
+| 0xC40F | 1 | Load (the only match) |
+| 0xC416 | 1 | Ignition angle, as 0.375 x raw - 23.625 (the only match) |
+| 0xC460-0xC463 | 1 each | Knock noise level, one per cylinder |
+| 0xC8EA-0xC8F1 | 2 each | Knock energy, one per cylinder |
+
+These are candidates from three snapshots, not proven. BMW TEST now checks them with changing revs. The
+knock correction was 0 throughout, so its place is unknown.
+
+A read costs about 36 ms of waiting plus 18 ms of framing before any data, so scattered values are not
+much cheaper than blocks. The best mix found is block 0x14, 0xC9AC-0xC9B9 (air mass and MAP), and RPM and
+injection time on their own: about 250 ms, or 4 rows a second, against 2.75 measured now.
+
+The closed loop flag is confirmed: it changed from 0 to 1 in a log at the moment the short term trim
+left 0 and the wideband reading moved to 1.0.
+
+### Next steps
+1. Check speed (block 0x18 byte 1) while driving.
+2. Go faster. The wait before each reply is the main limit. BMW TEST tries, with the engine off, a
+   standard (0x81) and a development (0x86) session, the shortest wait the ECU allows, and a list of
+   values of our own (service 0x2C). Any of these may be refused.
+3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+   it for logging until it is understood.
