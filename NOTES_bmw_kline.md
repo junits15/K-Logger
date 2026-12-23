@@ -179,25 +179,46 @@ Engine off, the ECU opened both the standard (0x81) and the development (0x86) s
 the list with `2C F0 04`. The timing service (0x83) stayed refused with 0x80, so the wait before a reply
 cannot be shortened. Reads took the same time during and after the test.
 
-A second test, engine off in the standard session:
-- `2C F0 01 01 06 16 09` (6 bytes of block 0x16) was accepted, so lists can also name a data block. It
-  returned `00 A3 03 AD 00 58`. That is memory from 0xE7ED, low byte first, not the bytes of the block.
-  It fits if the 9 counts from 0 and the ECU copies memory from where that value is.
-- A second value in a request of its own was refused with code 0x50, from a block at position 2 and from
-  memory at position 3. So the logger fell back to data blocks, at 2.75 rows a second (364 ms a row).
+Tests with several values, engine off. The standard and the development session behaved the same:
 
-In KWP2000 one request can describe several values. That has not been tried yet. BMW TEST now tries it
-in several forms, and BMW logging tries four of them each time it connects (`include/bmw_groups.h`).
+| Request | Result |
+| --- | --- |
+| Several addresses in one request, position counted in bytes from 1 | works |
+| The same, position counted in values | accepted, but the values overlap |
+| Several values from data blocks in one request | works |
+| Addresses and data blocks in one request | refused, code 0x12 |
+| Position 0 | refused, code 0x50 |
+| A second request that adds to the list | refused, code 0x50 |
+| A second list (0xF1) beside the first | refused, code 0x12 |
+| Memory reads (service 0x23) during the session | refused, code 0x12 |
 
-If the ECU takes one value only, memory reads are the fastest way left: RPM (2 bytes), air mass and MAP
-together (14 bytes from 0xC9AC), injection time (2 bytes), and one more request in turn. That is about
-240 ms a row. With all values in one list, a row would take about 85 ms.
+So there is one list, described in one request: `2C F0`, then `03 <position> <length> 00 <high> <low>` for
+each value. How long it may be is not known yet. BMW logging tries all values, then fewer.
 
-BMW TEST also asks for the memory behind values that have no known address (knock correction, speed,
-throttle angle, short term trim, closed loop), and saves 0xC400 to 0xCDFF to compare it with.
+### Where the data blocks get their values
+A list can also name a data block: `01 <position> <length> <block> <byte>`, with the byte counted from 1.
+It returns memory from the place of that byte, low byte first, not the bytes of the block. The ECU looks
+the place up in a table for each block, with one address for every byte. Byte 0 is just before the table,
+and holds a pointer to the table of the next block. So `2C F0 01 01 28 17 00` returned the table of block
+0x18: 4 other bytes, then 0xC5EF, 0xC5F8, 0xCA71, 0xCA70, 0xC807, 0xC806, 0xC300, 0xC301, 0xC359, 0xC40F.
+
+- That matches the places found before for battery, engine speed and load, and gives vehicle speed
+  (**0xC5F8**) and purge (**0xC359**). The table of block 0x19 follows, with injection time at 0xCBEC.
+- BMW logging reads the tables of blocks 0x11, 0x13, 0x14, 0x16 and 0x17 this way to find knock
+  correction, throttle angle, short term trim and others. It assumes that each table leads to that of the
+  block with the next number, as 0x17 leads to 0x18 and 0x19. It uses a table only if all its addresses
+  make sense, and a value only if it then matches its data block.
+- BMW TEST saves the tables of all blocks.
+
+### Row rates
+- Data blocks: 364 ms a row, 2.75 rows a second (measured).
+- Grouped memory reads: 250 ms a row, 4.0 rows a second (measured): RPM, then air mass and MAP together,
+  then injection time, then one more request in turn.
+- One list: a list of n bytes takes 36 + 1.15 x (14 + n) ms, so about 85 ms for 30 bytes, or 12 rows a
+  second (calculated).
 
 ### Next steps
 1. Check speed (block 0x18 byte 1) while driving.
-2. Run BMW TEST with the engine off, then log and compare the row rate.
+2. Log with the list, and compare the row rate.
 3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.

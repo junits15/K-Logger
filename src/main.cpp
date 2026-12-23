@@ -154,6 +154,7 @@ constexpr const char *CONFIG_TEMP_FILENAME = "/KCONFIG.NEW"; // only exists duri
 constexpr const char *PID_REPORT_FILENAME = "/PIDS.TXT"; // rewritten each boot
 constexpr const char *BMW_REPORT_PREFIX = "BMW_"; // files are BMW_0.TXT, BMW_1.TXT, ...
 constexpr const char *BMW_REPORT_SUFFIX = ".TXT";
+constexpr const char *BMW_GROUPS_FILENAME = "/BMWLIST.TXT"; // how BMW logging last read the values
 constexpr const char *SD_LOG_PREFIX = "KLOG_"; // files are KLOG_0.CSV, KLOG_1.CSV, ...
 constexpr const char *SD_LOG_SUFFIX = ".CSV";
 constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is unreliable
@@ -1233,55 +1234,27 @@ private:
   bool ok_ = true;
 };
 
-// Looks for ways to get many values with one request, then tries the groups that BMW logging would
-// use (see include/bmw_groups.h) with every value. Only runs with the engine off.
+// Saves the ECU's tables of where each data block's bytes are in memory, then tries the groups that
+// BMW logging would use (see include/bmw_groups.h) with every value. Only runs with the engine off.
 template <typename Publish, typename Left>
 void bmwGroupTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
-  auto send = [&](const char *name, const uint8_t *request, size_t len) {
-    bmwExchange(Serial1, request, len, BMW_REQUEST_GAP_MS, x);
+  auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
+    bmwExchange(Serial1, request.begin(), request.size(), BMW_REQUEST_GAP_MS, x);
     bmwPrintExchange(file.text, name, x);
     return x.result == BmwResult::Ok;
   };
-  auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
-    return send(name, request.begin(), request.size());
-  };
-  auto step = [&] {
+
+  file.text.println("\nAddress tables, each read through the block before it");
+  ask("Open session", {KWP_OPEN_SESSION, BMW_STANDARD_SESSION});
+  for (uint8_t i = 0; i < BMW_BLOCK_COUNT && !left(); i++) {
+    ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+    if (ask("Table", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, BMW_TABLE_BYTES,
+                      BMW_BLOCKS[i].id, 0})) {
+      ask("Read", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
+    }
     file.saveIfBig();
     t.step++;
     publish();
-  };
-
-  file.text.println("\nList test, engine off");
-  for (uint8_t session : {BMW_DEVELOPMENT_SESSION, BMW_STANDARD_SESSION}) {
-    ask("Open session", {KWP_OPEN_SESSION, session});
-    for (const BmwListTry &l : BMW_LIST_TRIES) {
-      if (left()) {
-        break;
-      }
-      if (l.clear) {
-        ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
-      }
-      if (send(l.name, l.request, l.len)) {
-        ask("Read", {KWP_READ_BLOCK, l.request[1]});
-      }
-      step();
-    }
-  }
-  for (const uint8_t(&h)[3] : BMW_ADDRESS_HINTS) {
-    if (left()) {
-      break;
-    }
-    ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
-    if (ask("Memory behind a block",
-            {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, h[2], h[0], h[1]})) {
-      ask("Read", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
-    }
-    step();
-  }
-  for (uint8_t i = 0; i < BMW_HINT_MEMORY_READS && !left(); i++) {
-    const uint16_t address = BMW_HINT_MEMORY + i * 128;
-    ask("Memory", {KWP_READ_MEMORY, 0, (uint8_t)(address >> 8), (uint8_t)(address & 0xFF), 128});
-    step();
   }
   ask("Clear", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
   ask("Close session", {KWP_CLOSE_SESSION});
@@ -1307,9 +1280,9 @@ void bmwGroupTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publ
       }
     }
   }
-  file.text.printf("Speed, fast values only: %u of %u reads OK in %lu ms, %u passes\n", good, asked,
+  file.text.printf("Speed: %u of %u reads OK in %lu ms, %u passes\n", good, asked,
                    (unsigned long)(millis() - start), BMW_GROUP_TEST_PASSES);
-  if (bmwGroups.usesLists()) {
+  if (bmwGroups.usesList()) {
     bmwGroups.stop(Serial1, x);
   }
   t.step++;
@@ -1365,7 +1338,7 @@ void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish pub
 }
 
 // Asks the ECU to identify itself and reads every known data block. Then, with the engine off, it
-// tests ways to read faster; with the engine running, it compares memory with the blocks. Saves the
+// tests the fast way to read; with the engine running, it compares memory with the blocks. Saves the
 // raw messages. Stops early if the user leaves the mode.
 void runBmwTest() {
   static BmwExchange x; // too big for the task stack
@@ -1420,7 +1393,7 @@ void runBmwTest() {
     t.steps += BMW_MEMORY_ROUNDS;
     bmwMemoryTest(file, x, t, publish, left);
   } else if (t.blocks && !left()) {
-    t.steps += 2 * BMW_LIST_TRY_COUNT + BMW_HINT_COUNT + BMW_HINT_MEMORY_READS + 1;
+    t.steps += BMW_BLOCK_COUNT + 1;
     publish();
     bmwGroupTest(file, x, t, publish, left);
   }
@@ -1472,6 +1445,20 @@ void waitWhileSendingLogs() {
   }
 }
 
+// Prints how BMW logging reads the values, and keeps it on the card for later questions.
+void reportBmwGroups() {
+  bmwGroups.describe(Serial);
+  SdLock lock;
+  if (!snapshot().sdMounted) {
+    return;
+  }
+  File f = SD.open(BMW_GROUPS_FILENAME, FILE_WRITE);
+  if (f) {
+    bmwGroups.describe(f);
+    f.close();
+  }
+}
+
 // Groups the chosen parameters. If that fails, logging goes on with data blocks.
 void startBmwGroups(BmwExchange &x) {
   {
@@ -1480,7 +1467,7 @@ void startBmwGroups(BmwExchange &x) {
     bmwGroups.plan(bmwParams.pids, bmwParams.count, bmwTierOf);
   }
   bmwGroups.start(Serial1, x);
-  bmwGroups.describe(Serial);
+  reportBmwGroups();
 }
 
 // Logs BMW values from the engine ECU until the user picks another mode.
@@ -1522,7 +1509,7 @@ void bmwLogMode() {
         startBmwGroups(x);
       } else if (bmwGroups.needsRunningCheck() && !snapshot().logging) { // it would leave a gap
         bmwGroups.check(Serial1, x);
-        bmwGroups.describe(Serial);
+        reportBmwGroups();
       }
       grouped = bmwGroups.active();
       PassResult r = pollOnce(passIndex++);
@@ -1534,7 +1521,7 @@ void bmwLogMode() {
       handleLinkLost();
     }
   }
-  if (bmwGroups.usesLists()) {
+  if (bmwGroups.usesList()) {
     bmwGroups.stop(Serial1, x);
   }
   applyLoggingRequest(); // closes a log that was open when the mode changed

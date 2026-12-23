@@ -6,10 +6,10 @@
 //
 // The ECU waits about 36 ms before every reply, so what costs time is the number of requests.
 // Values are therefore read in groups, one request each. There are two kinds of group:
-// - A list that the ECU sends as a data block of our own. The ECU is told where each value is, and
-//   forgets it when the session ends. Fastest, because one list can hold values from anywhere.
-//   Not every ECU takes more than one value in a list, so this is found out when logging starts.
-// - A stretch of the ECU's memory with several values in it.
+// - A list that the ECU sends as a data block of our own. The ECU is told where each value is in its
+//   memory, and forgets it when the session ends. Fastest, because the values can be anywhere.
+// - A stretch of the ECU's memory with several values in it. Used if the ECU refuses the list.
+//   There is never both, because the ECU refuses to read stretches during a session.
 // Nothing is written to the places the values are read from.
 //
 // The memory places belong to one software version, so each value is compared with its data block
@@ -17,16 +17,18 @@
 
 constexpr uint8_t BMW_VALUES_MAX = 50;
 constexpr uint8_t BMW_GROUPS_MAX = 14;
-constexpr uint8_t BMW_LISTS_MAX = 4;
+constexpr uint8_t BMW_LIST_MAX = 42;         // values; more do not fit in one request
+constexpr uint8_t BMW_LIST_MIN = 4;          // with fewer, stretches are as fast
 constexpr uint8_t BMW_STRETCH_MAX = 128;     // bytes; the longest read tried on the car
 constexpr uint8_t BMW_GROUP_FAILURES = 3;    // reads in a row
 constexpr uint8_t BMW_GROUP_CHECKS = 5;      // tries, because values can change during a check
-constexpr uint8_t BMW_LIST_REQUEST_MAX = 240; // bytes; the length byte allows 255
 
 // Reading a byte costs 1.15 ms and a request about 54 ms, so reading over a gap can be cheaper than
 // a second request. Less so if the values on the other side are needed less often.
 constexpr uint8_t BMW_GAP_SAME_TIER = 46;
 constexpr uint8_t BMW_GAP_OTHER_TIER = 16;
+
+constexpr uint16_t BMW_RAM_START = 0xC000;
 
 // How often a value is wanted.
 enum BmwTier : uint8_t { BMW_EVERY_PASS, BMW_OFTEN, BMW_SELDOM, BMW_NOT_LOGGED };
@@ -62,23 +64,22 @@ public:
   // Sets up the groups and checks them. Returns whether they can be used.
   bool start(Stream &port, BmwExchange &x) {
     clearGroups();
-    refusal_ = 0;
+    refusedSize_ = 0;
     ask(port, x, {KWP_OPEN_SESSION, BMW_STANDARD_SESSION});
     if (x.result == BmwResult::Silent) { // no use waiting for every other request too
       return false;
     }
-    makeLists(port, x);
-    if (!usesLists()) {
-      stop(port, x);
+    findAddresses(port, x);
+    if (makeList(port, x)) {
+      check(port, x);
+      if (active_) {
+        return true;
+      }
     }
+    stop(port, x);
+    clearGroups();
     makeStretches();
     check(port, x);
-    if (!active_ && usesLists()) {
-      stop(port, x);
-      clearGroups();
-      makeStretches();
-      check(port, x);
-    }
     return active_;
   }
 
@@ -86,6 +87,9 @@ public:
   void check(Stream &port, BmwExchange &x) {
     bool matched[BMW_VALUES_MAX] = {};
     for (uint8_t attempt = 0; attempt < BMW_GROUP_CHECKS; attempt++) {
+      if (attempt == 2 && !(matched[0] && matched[1])) {
+        break; // another software version
+      }
       uint32_t done[8] = {}; // blocks read on this attempt, one bit each
       for (uint8_t i = 0; i < valueCount_; i++) {
         const uint8_t block = values_[i].entry->block;
@@ -104,7 +108,8 @@ public:
     }
     for (uint8_t i = 0; i < valueCount_; i++) {
       Value &v = values_[i];
-      v.trusted = matched[i] || (v.group != NONE && !canCheck(v) && groups_[v.group].fresh);
+      v.trusted = canCheck(v) ? matched[i] && (v.entry->ram || tableProven(v, matched))
+                              : v.group != NONE && groups_[v.group].fresh;
     }
     for (uint8_t i = 0; i < valueCount_; i++) {
       if (values_[i].group != NONE && values_[i].trusted) {
@@ -121,8 +126,8 @@ public:
   bool read(uint8_t group, Stream &port, BmwExchange &x, uint32_t gapMs, uint32_t timeoutMs) {
     Group &g = groups_[group];
     uint8_t header; // bytes of the reply before the values
-    if (g.listId) {
-      const uint8_t request[] = {KWP_READ_BLOCK, g.listId};
+    if (g.isList) {
+      const uint8_t request[] = {KWP_READ_BLOCK, BMW_OWN_BLOCK};
       bmwExchange(port, request, sizeof(request), gapMs, x, timeoutMs);
       header = 6;
     } else {
@@ -141,19 +146,15 @@ public:
     return g.fresh;
   }
 
-  // Has the ECU forget the lists.
+  // Has the ECU forget the list.
   void stop(Stream &port, BmwExchange &x) {
-    for (uint8_t i = 0; i < groupCount_; i++) {
-      if (groups_[i].listId) {
-        ask(port, x, {KWP_DEFINE_LIST, groups_[i].listId, LIST_CLEAR});
-      }
-    }
+    ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
     ask(port, x, {KWP_CLOSE_SESSION});
     active_ = false;
   }
 
   bool active() const { return active_; }
-  bool usesLists() const { return groupCount_ && groups_[0].listId; }
+  bool usesList() const { return groupCount_ && groups_[0].isList; }
   uint8_t groupCount() const { return groupCount_; }
   uint8_t tier(uint8_t group) const { return groups_[group].tier; }
 
@@ -181,12 +182,13 @@ public:
   // Lists the groups and what became of each value.
   void describe(Print &out) const {
     out.printf("Groups %s\n", active_ ? "in use" : "not in use");
-    if (refusal_) {
-      out.printf("Last list refused with code %02X (FF = no answer or wrong length)\n", refusal_);
+    if (refusedSize_) {
+      out.printf("A list of %u values did not work (code %02X, FF = no answer or wrong length)\n",
+                 refusedSize_, refusal_);
     }
     for (uint8_t g = 0; g < groupCount_; g++) {
-      if (groups_[g].listId) {
-        out.printf("List %02X", groups_[g].listId);
+      if (groups_[g].isList) {
+        out.print("List");
       } else {
         out.printf("Memory %04X", groups_[g].address);
       }
@@ -194,7 +196,7 @@ public:
       for (uint8_t i = 0; i < valueCount_; i++) {
         const Value &v = values_[i];
         if (v.group == g) {
-          out.printf("  %s = %ld%s\n", v.entry->name, (long)raw(v),
+          out.printf("  %s at %04X = %ld%s\n", v.entry->name, v.address, (long)raw(v),
                      !groups_[g].fresh ? ", could not be read"
                      : !v.trusted      ? ", does not match its data block"
                      : canCheck(v)     ? ""
@@ -215,27 +217,23 @@ private:
   struct Value {
     const PidCatalogEntry *entry;
     BmwTier tier;
+    uint16_t address; // 0 if unknown
     uint8_t group;
     uint8_t offset; // in the group
+    bool tableAgrees; // the ECU's table that the address is from also holds one from the catalog
     bool trusted;
   };
   struct Group {
-    uint8_t listId;   // 0 for a stretch of memory
-    uint16_t address; // of a stretch
+    bool isList;
+    uint16_t address; // if it is a stretch
     uint8_t start;    // in data_
     uint8_t bytes;
     uint8_t tier; // of its most wanted value
     bool fresh;
   };
-  // How the ECU wants a list with several values to be described.
-  struct ListStyle {
-    bool fromBlocks;      // values are named by data block, not by memory address
-    bool positionInBytes; // the position of a value counts bytes, not values
-  };
-
   void add(const PidCatalogEntry *entry, BmwTier tier) {
     if (entry->block && !find(entry) && valueCount_ < BMW_VALUES_MAX) {
-      values_[valueCount_++] = {entry, tier, NONE, 0, false};
+      values_[valueCount_++] = {entry, tier, entry->ram, NONE, 0, false, false};
     }
   }
 
@@ -248,12 +246,19 @@ private:
     return nullptr;
   }
 
-  static bool canCheck(const Value &v) {
-    return v.group != NONE && !v.entry->ramOnly() && !v.entry->ramNoisy;
+  // Whether the table that the address is from is the right one. A match of zeros does not show that,
+  // and a knock correction that is always 0 would be a dangerous mistake.
+  bool tableProven(const Value &v, const bool *matched) const {
+    bool proven = v.tableAgrees;
+    for (uint8_t i = 0; i < valueCount_ && !proven; i++) {
+      const Value &o = values_[i];
+      proven = matched[i] && !o.entry->ram && o.entry->block == v.entry->block && raw(o) != 0;
+    }
+    return proven;
   }
 
-  bool listedFromBlock(const Value &v) const {
-    return groups_[v.group].listId && (style_.fromBlocks || !v.entry->ram);
+  static bool canCheck(const Value &v) {
+    return v.group != NONE && !v.entry->ramOnly() && !v.entry->ramNoisy;
   }
 
   bool ask(Stream &port, BmwExchange &x, std::initializer_list<uint8_t> request) {
@@ -276,84 +281,122 @@ private:
       return nullptr;
     }
     Group &g = groups_[groupCount_];
-    g = {0, 0, dataUsed_, 0, BMW_NOT_LOGGED, false};
+    g = {false, 0, dataUsed_, 0, BMW_NOT_LOGGED, false};
     return &g;
   }
 
-  // ---- Lists ----
+  // ---- The list ----
 
-  void makeLists(Stream &port, BmwExchange &x) {
-    // Engine speed and MAP show which way of describing a list works, if any.
-    const uint8_t two[] = {0, 1};
-    bool found = false;
-    for (uint8_t i = 0; i < 4 && !found; i++) {
-      style_ = {i >= 2, i % 2 == 1};
-      found = defineList(port, x, BMW_OWN_BLOCK, two, 2);
-    }
-    if (!found) {
-      ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
-      return;
-    }
-
-    // Everything in one list if possible. If not, only the values with a known address, in as few
-    // lists as it takes.
-    uint8_t order[BMW_VALUES_MAX];
-    uint8_t count = 0;
+  // Finds the memory places that are not in the catalog, in the ECU's own tables. For each data
+  // block it has a table of where every byte comes from. A list that names byte n of a block starts
+  // at the place in entry n of that table. Entry 0 is just before the table, and leads to the table of
+  // the next block: 4 other bytes, then one address for each byte of that block, low byte first.
+  void findAddresses(Stream &port, BmwExchange &x) {
     for (uint8_t i = 0; i < valueCount_; i++) {
-      if (!style_.fromBlocks || !values_[i].entry->ramOnly()) {
-        order[count++] = i;
+      bool wanted = !values_[i].entry->ram;
+      for (uint8_t j = 0; j < i && wanted; j++) { // unless this block is already done
+        wanted = values_[j].entry->ram || values_[j].entry->block != values_[i].entry->block;
       }
-    }
-    if (addList(port, x, order, count)) {
-      return;
-    }
-    if (!style_.fromBlocks) { // the ECU may not take both kinds in one list
-      count = 0;
-      for (uint8_t i = 0; i < valueCount_; i++) {
-        if (values_[i].entry->ram) {
-          order[count++] = i;
-        }
+      if (wanted) {
+        findAddresses(port, x, values_[i].entry->block);
       }
-      if (addList(port, x, order, count)) {
-        return;
-      }
-    }
-    uint8_t limit = count;
-    for (uint8_t first = 0; first < count && groupCount_ < BMW_LISTS_MAX;) {
-      uint8_t added = 0;
-      for (uint8_t size : {40, 24, 16, 12, 8, 6, 4, 3, 2}) {
-        const uint8_t n = min<uint8_t>(size, count - first);
-        if (size <= limit && addList(port, x, order + first, n)) {
-          limit = size;
-          added = n;
-          break;
-        }
-      }
-      if (!added) {
-        break;
-      }
-      first += added;
     }
   }
 
-  // Has the ECU make a list, and keeps it as a group if it works.
-  bool addList(Stream &port, BmwExchange &x, const uint8_t *order, uint8_t count) {
-    const uint8_t id = BMW_OWN_BLOCK + groupCount_;
-    if (!defineList(port, x, id, order, count)) {
+  void findAddresses(Stream &port, BmwExchange &x, uint8_t block) {
+    uint8_t bytes = 0; // of the block that hold known values
+    for (const PidCatalogEntry &e : BMW_CATALOG) {
+      if (e.block == block) {
+        bytes = max<uint8_t>(bytes, e.first + e.len);
+      }
+    }
+    const uint8_t size = 4 + 2 * bytes;
+    ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR}); // refused if there is none
+    if (!ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, size,
+                       (uint8_t)(block - 1), 0}) ||
+        !ask(port, x, {KWP_READ_BLOCK, BMW_OWN_BLOCK}) || x.rxLen != (size_t)size + 7) {
+      return;
+    }
+    const uint8_t *table = x.rx + 6 + 4;
+    auto entry = [&](uint8_t n) -> uint16_t { return table[2 * n] | table[2 * n + 1] << 8; };
+    auto addressOf = [&](const PidCatalogEntry &e) -> uint16_t {
+      const uint16_t address = entry(e.first + e.len - 1); // the low byte comes last in a block
+      const bool valid = address >= BMW_RAM_START && (e.len == 1 || entry(e.first) == address + 1);
+      return valid ? address : 0;
+    };
+    bool agrees = false;
+    for (const PidCatalogEntry &e : BMW_CATALOG) {
+      if (e.block == block) {
+        if (!addressOf(e)) {
+          return; // not the table it should be
+        }
+        agrees |= addressOf(e) == e.ram;
+      }
+    }
+    for (uint8_t i = 0; i < valueCount_; i++) {
+      Value &v = values_[i];
+      if (v.entry->block == block && !v.entry->ram) {
+        v.address = addressOf(*v.entry);
+        v.tableAgrees = agrees;
+      }
+    }
+  }
+
+  // Makes the longest list that the ECU accepts, with the most wanted values first.
+  bool makeList(Stream &port, BmwExchange &x) {
+    uint8_t order[BMW_VALUES_MAX] = {0, 1}; // engine speed and MAP
+    uint8_t count = 2;
+    for (BmwTier tier : {BMW_EVERY_PASS, BMW_OFTEN, BMW_SELDOM}) {
+      for (bool ramOnly : {true, false}) { // the others can also come from a data block
+        for (uint8_t i = 2; i < valueCount_; i++) {
+          if (values_[i].tier == tier && values_[i].entry->ramOnly() == ramOnly &&
+              values_[i].address) {
+            order[count++] = i;
+          }
+        }
+      }
+    }
+    if (tryList(port, x, order, min(count, BMW_LIST_MAX))) {
+      return true;
+    }
+    for (uint8_t size : {36, 32, 28, 24, 20, 16, 12, 10, 8, 6, 4}) {
+      if (size < min(count, BMW_LIST_MAX) && size >= BMW_LIST_MIN && tryList(port, x, order, size)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Describes the list in one request, because the ECU refuses to add to a list. Then reads it to
+  // see whether everything is in it.
+  bool tryList(Stream &port, BmwExchange &x, const uint8_t *order, uint8_t count) {
+    uint8_t request[2 + 6 * BMW_LIST_MAX] = {KWP_DEFINE_LIST, BMW_OWN_BLOCK};
+    size_t n = 2;
+    uint8_t bytes = 0;
+    for (uint8_t i = 0; i < count; i++) {
+      const Value &v = values_[order[i]];
+      const uint8_t item[] = {LIST_FROM_MEMORY, (uint8_t)(bytes + 1), v.entry->len,
+                              0, (uint8_t)(v.address >> 8), (uint8_t)(v.address & 0xFF)};
+      memcpy(request + n, item, sizeof(item));
+      n += sizeof(item);
+      bytes += v.entry->len;
+    }
+    ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR}); // refused if there is none
+    bmwExchange(port, request, n, BMW_REQUEST_GAP_MS, x);
+    if (x.result != BmwResult::Ok || !ask(port, x, {KWP_READ_BLOCK, BMW_OWN_BLOCK}) ||
+        x.rxLen != (size_t)bytes + 7) {
+      refusedSize_ = count;
+      refusal_ = x.result == BmwResult::Refused ? x.rx[6] : 0xFF;
       return false;
     }
-    const uint8_t bytes = x.rxLen - 7;
-    Group *g = newGroup(bytes);
-    if (!g) {
-      return false;
-    }
-    g->listId = id;
-    g->bytes = bytes;
+
+    Group &g = *newGroup(bytes); // there are no others yet, so there is room
+    g.isList = true;
+    g.bytes = bytes;
     for (uint8_t i = 0, offset = 0; i < count; i++) {
       Value &v = values_[order[i]];
       v.group = groupCount_;
       v.offset = offset;
-      g->tier = min<uint8_t>(g->tier, v.tier);
       offset += v.entry->len;
     }
     dataUsed_ += bytes;
@@ -361,47 +404,15 @@ private:
     return true;
   }
 
-  // Describes a list in one request, then reads it to see whether everything is in it.
-  bool defineList(Stream &port, BmwExchange &x, uint8_t id, const uint8_t *order, uint8_t count) {
-    uint8_t request[BMW_LIST_REQUEST_MAX] = {KWP_DEFINE_LIST, id};
-    size_t n = 2;
-    uint8_t bytes = 0;
-    for (uint8_t i = 0; i < count; i++) {
-      const PidCatalogEntry *e = values_[order[i]].entry;
-      if (n + 6 > sizeof(request)) {
-        return false;
-      }
-      const uint8_t position = (style_.positionInBytes ? bytes : i) + 1;
-      if (e->ram && !style_.fromBlocks) {
-        const uint8_t item[] = {LIST_FROM_MEMORY, position, e->len,
-                                0, (uint8_t)(e->ram >> 8), (uint8_t)(e->ram & 0xFF)};
-        memcpy(request + n, item, sizeof(item));
-        n += sizeof(item);
-      } else { // here the ECU counts the bytes of the block from 0
-        const uint8_t item[] = {LIST_FROM_BLOCK, position, e->len, e->block, e->first};
-        memcpy(request + n, item, sizeof(item));
-        n += sizeof(item);
-      }
-      bytes += e->len;
-    }
-    ask(port, x, {KWP_DEFINE_LIST, id, LIST_CLEAR}); // refused if there is none
-    bmwExchange(port, request, n, BMW_REQUEST_GAP_MS, x);
-    if (x.result == BmwResult::Ok && ask(port, x, {KWP_READ_BLOCK, id}) &&
-        x.rxLen == (size_t)bytes + 7) {
-      return true;
-    }
-    refusal_ = x.result == BmwResult::Refused ? x.rx[6] : 0xFF;
-    return false;
-  }
-
   // ---- Stretches of memory ----
 
-  // Groups the values that are in no list by how close together they are in memory.
+  // Groups the values by how close together they are in memory. Only for places in the catalog: the
+  // others are scattered, and faster to get from a data block.
   void makeStretches() {
     uint8_t order[BMW_VALUES_MAX];
     uint8_t count = 0;
     for (uint8_t i = 0; i < valueCount_; i++) {
-      if (values_[i].group == NONE && values_[i].entry->ram && !comesWithBlock(values_[i])) {
+      if (values_[i].entry->ram && !comesWithBlock(values_[i])) {
         uint8_t at = count++;
         for (; at > 0 && values_[order[at - 1]].entry->ram > values_[i].entry->ram; at--) {
           order[at] = order[at - 1];
@@ -440,7 +451,7 @@ private:
     }
     for (uint8_t i = 0; i < valueCount_; i++) {
       const Value &o = values_[i];
-      if (o.group == NONE && !o.entry->ram && o.entry->block == v.entry->block &&
+      if (!o.entry->ram && o.entry->block == v.entry->block &&
           o.tier <= v.tier) {
         return true;
       }
@@ -478,9 +489,9 @@ private:
       }
       const int32_t a = bmwRaw(e, before + e->first), b = bmwRaw(e, x.rx + 6 + e->first);
       const int32_t low = min(a, b), high = max(a, b), now = raw(v);
-      // A list from data blocks has the right values, so this only tells whether they are in the
-      // right places. Knock and ignition values change too fast for a close comparison.
-      const int32_t part = listedFromBlock(v) ? 4 : 20;
+      // The ECU's own table is right about what a value is, so for those places a rough check is
+      // enough. Several of them change too fast for a close one.
+      const int32_t part = e->ram ? 20 : 4;
       const int32_t slack = max<int32_t>(2, max(abs(low), abs(high)) / part);
       matched[i] |= now >= low - slack && now <= high + slack;
     }
@@ -493,10 +504,10 @@ private:
     return bmwRaw(v.entry, swapped);
   }
 
-  ListStyle style_ = {false, false};
   Value values_[BMW_VALUES_MAX];
   Group groups_[BMW_GROUPS_MAX];
   uint8_t data_[255];
-  uint8_t valueCount_ = 0, groupCount_ = 0, dataUsed_ = 0, failures_ = 0, refusal_ = 0;
+  uint8_t valueCount_ = 0, groupCount_ = 0, dataUsed_ = 0, failures_ = 0;
+  uint8_t refusedSize_ = 0, refusal_ = 0;
   bool active_ = false, checkedRunning_ = false;
 };

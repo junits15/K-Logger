@@ -26,9 +26,9 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"Ign3", 0, 1, 0x14, 11, false, -0.375f, 72.0f, 2},
     {"Ign4", 0, 1, 0x14, 12, false, -0.375f, 72.0f, 2},
     {"Load", 0, 1, 0x18, 9, false, 0.39215686f, 0.0f, 1, 0, 0xC40F}, // %
-    {"Speed", 0, 1, 0x18, 1, false, 1.0f, 0.0f, 0},           // km/h. UNVERIFIED: only seen at 0
+    {"Speed", 0, 1, 0x18, 1, false, 1.0f, 0.0f, 0, 0, 0xC5F8},           // km/h. UNVERIFIED: only seen at 0
     {"Battery", 0, 1, 0x18, 0, false, 0.11294118f, 0.0f, 2, 0, 0xC5EF}, // V
-    {"Purge", 0, 1, 0x18, 8, false, 0.39215686f, 0.0f, 1},    // %, probably the tank vent valve
+    {"Purge", 0, 1, 0x18, 8, false, 0.39215686f, 0.0f, 1, 0, 0xC359},    // %, probably the tank vent valve
     {"Cool", 0, 1, 0x13, 0, false, 0.75f, -48.0f, 1, 0, 0xC580}, // degC
     {"IAT", 0, 1, 0x13, 1, false, 0.75f, -48.0f, 1, 0, 0xC583}, // degC
     {"MAPup", 0, 2, 0x13, 4, false, 0.0036621653f, 0.0f, 1, 0, 0xE4BE}, // kPa, between throttle and charger
