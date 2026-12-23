@@ -4,7 +4,9 @@
 #include <string.h>
 
 // Raw requests in BMW's own diagnostic protocol (KWP2000*), for reading the engine ECU's data.
-// Read-only: the only requests here are identification and "read" services.
+// Logging only uses identification and "read" services. BMW TEST also tries temporary settings, with
+// the engine off: a diagnostic session, a shorter wait before replies, and a list of values to send
+// together. The ECU keeps none of them after the session. Nothing here writes, clears or programs.
 //
 // 9600 baud, even parity, no wake-up needed. Message format, with an XOR checksum:
 //   B8 <to> <from> <data length> <data...> <checksum>
@@ -20,7 +22,10 @@ constexpr uint8_t BMW_KWP_FORMAT = 0xB8;
 constexpr uint8_t KWP_READ_IDENT = 0x1A;    // with 0x80: ECU identification
 constexpr uint8_t KWP_READ_BLOCK = 0x21;    // readDataByLocalIdentifier
 constexpr uint8_t KWP_READ_MEMORY = 0x23;   // with a 3-byte address and a length
-constexpr uint8_t KWP_TIMING = 0x83;        // only with the two read functions below
+constexpr uint8_t KWP_OPEN_SESSION = 0x10;
+constexpr uint8_t KWP_CLOSE_SESSION = 0x20;
+constexpr uint8_t KWP_DEFINE_LIST = 0x2C;   // which values a block of our own holds
+constexpr uint8_t KWP_TIMING = 0x83;        // with one of BmwTiming
 constexpr uint8_t KWP_NEGATIVE = 0x7F;
 constexpr uint8_t KWP_PENDING = 0x78;       // "still working on it, wait for another reply"
 
@@ -70,30 +75,43 @@ constexpr BmwBlock BMW_BLOCKS[] = {
 };
 constexpr uint8_t BMW_BLOCK_COUNT = sizeof(BMW_BLOCKS) / sizeof(BMW_BLOCKS[0]);
 
-// Speed test: the blocks a fast log needs, read over and over with ever shorter gaps.
+// Settings test. The other sessions the EDIABAS file lists are for the factory and for programming.
+constexpr uint8_t BMW_SESSIONS[] = {0x81, 0x86}; // standard, development
+enum BmwTiming : uint8_t { TIMING_LIMITS = 0, TIMING_DEFAULTS = 1, TIMING_IN_USE = 2, TIMING_SET = 3 };
+constexpr uint8_t BMW_TIMING_VALUES = 5; // the first is the ECU's shortest wait before a reply
+constexpr uint8_t BMW_OWN_BLOCK = 0xF0;
 constexpr uint8_t BMW_SPEED_BLOCKS[] = {0x14, 0x16, 0x18, 0x19};
-constexpr uint8_t BMW_SPEED_GAPS_MS[] = {20, 5, 0};
 constexpr uint8_t BMW_SPEED_ROUNDS = 10;
+constexpr uint8_t BMW_SPEED_MAX_FAILURES = 3;
 
-// The two functions of KWP_TIMING that only read. 0x01 and 0x03 change the timing: do not send them.
-constexpr uint8_t BMW_TIMING_READS[] = {0x00, 0x02}; // possible limits, values in use
+// Memory test: checks where in RAM the ECU keeps the values that the data blocks report. Each round
+// reads a block and then the places that seem to hold the same values, close together in time.
+// The addresses come from comparing RAM with the blocks on a 2006 R53; see NOTES_bmw_kline.md.
+struct BmwMemoryRead {
+  uint8_t block; // data block to read, or 0 to read memory
+  uint16_t address;
+  uint8_t size;
+};
+constexpr BmwMemoryRead BMW_MEMORY_ROUND[] = {
+    {0x18, 0, 0},     // RPM and load
+    {0, 0xC950, 2},   // RPM
+    {0, 0xCA70, 4},   // RPM
+    {0, 0xC850, 24},  // RPM and air mass
+    {0x16, 0, 0},     // air mass
+    {0, 0xC736, 10},  // air mass
+    {0, 0xC9A6, 20},  // air mass and MAP
+    {0x13, 0, 0},     // MAP
+    {0x19, 0, 0},     // injection time
+    {0, 0xCBAC, 70},  // injection time
+    {0, 0xC8DC, 40},  // injection time, knock energy by cylinder
+    {0x14, 0, 0},     // knock and ignition
+    {0, 0xC40E, 14},  // ignition angle, load
+    {0, 0xC460, 8},   // knock noise by cylinder
+};
+constexpr uint8_t BMW_MEMORY_ROUNDS = 35; // about a second each
 
-// Memory test: reads the ECU's RAM, to find where it keeps the values that the blocks report.
-// The ranges are the RAM areas the EDIABAS file lists. After each page one block is read, so that
-// the memory can be compared with values from about the same moment.
-struct BmwMemoryArea {
-  uint32_t start;
-  uint16_t size; // a multiple of BMW_MEMORY_PAGE
-  const char *name;
-};
-constexpr BmwMemoryArea BMW_MEMORY_AREAS[] = {
-    {0xF600, 0x0800, "IRAM"},
-    {0xE000, 0x0800, "XRAM"},
-    {0xC000, 0x2000, "EXRAM"},
-};
-constexpr uint8_t BMW_MEMORY_PAGE = 128;
-constexpr uint8_t BMW_MEMORY_PAGES = (0x0800 + 0x0800 + 0x2000) / BMW_MEMORY_PAGE;
-constexpr uint8_t BMW_COMPARE_BLOCKS[] = {0x18, 0x13, 0x16, 0x19, 0x14};
+// Read as well while the ECU is pulling timing, to find the correction of each cylinder.
+constexpr BmwMemoryRead BMW_KNOCK_MEMORY[] = {{0, 0xC400, 128}, {0, 0xC480, 128}};
 
 inline uint8_t bmwChecksum(const uint8_t *b, size_t n) {
   uint8_t x = 0;

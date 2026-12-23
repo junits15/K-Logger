@@ -69,14 +69,15 @@ The decoding matches BMW's ISTA software in every reading of a capture from that
 The ECU sends values in blocks, so the rate depends on how many blocks are read, not how many
 values. The default list reads five blocks every pass: engine speed, manifold pressure, air mass,
 injection time, knock and ignition angles all come with them. Each block
-takes about 70 ms on the car, half of it the ECU's own waiting time, so expect about 2.7 rows a
-second. Leaving out everything that needs a block (see
+takes about 70 ms on the car, half of it the ECU's own waiting time, so expect about 2.75 rows
+a second. Leaving out everything that needs a block (see
 [include/bmw_params.h](include/bmw_params.h)) makes it faster.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
 - **KnockCor** is the ignition correction for knock. Negative means timing was pulled.
 - **KnockLvl** is the background noise level, not a count of knocks.
-- **Speed** and **ClLoop** (1 = closed loop fuelling) are unverified.
+- **ClLoop** is 1 when the ECU corrects the fuelling from its O2 sensor (closed loop).
+- **Speed** is unverified.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
 
 ### Choosing parameters on the device
@@ -101,16 +102,19 @@ back afterwards, so what you see is what the ECU still holds.
 
 ### BMW test mode
 
-Finds out what the engine ECU answers over BMW's own diagnostic protocol. It only sends
-identification and read requests, so it changes nothing in the ECU.
+Finds out what the engine ECU answers over BMW's own diagnostic protocol, and looks for faster ways
+to read it. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
+itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
+identification and reads each known data block. What comes next depends on the engine:
 
-Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by itself. It waits about
-6 seconds for the ECU to end its OBD session, asks for the ECU's identification, reads each known
-data block, then measures how fast the main ones can be read. Last, it asks for the ECU's timing
-settings and reads its RAM, to find a faster way to log. The whole test takes about 45 seconds.
-Do it parked. The raw messages are saved to `BMW_0.TXT`, `BMW_1.TXT` and so on, and all but the RAM
-are printed on the serial monitor. **RUN AGAIN** makes
-another file, for example with the engine running.
+- **Engine off:** tries temporary communication settings: a diagnostic session, a shorter wait before
+  each reply, and a list of values to send together. It puts the defaults back at the end, and
+  turning the ignition off clears them too. This takes about 25 seconds.
+- **Engine running:** the screen says **CHANGE THE REVS**. Move them slowly between idle and 3,000 rpm
+  until it is done, about 40 seconds. It compares places in the ECU's memory with the known values.
+
+Nothing is written, cleared or programmed in the ECU. The raw messages are saved to `BMW_0.TXT`,
+`BMW_1.TXT` and so on. **RUN AGAIN** makes another file.
 
 "NO ANSWER" means the ECU did not reply. Check that the ignition is on.
 
