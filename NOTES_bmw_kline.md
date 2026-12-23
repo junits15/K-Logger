@@ -193,7 +193,8 @@ Tests with several values, engine off. The standard and the development session 
 | Memory reads (service 0x23) during the session | refused, code 0x12 |
 
 So there is one list, described in one request: `2C F0`, then `03 <position> <length> 00 <high> <low>` for
-each value. How long it may be is not known yet. BMW logging tries all values, then fewer.
+each value. A list of 19 values (29 bytes) works, also with the engine running. The limit is not known.
+BMW logging tries all values, then fewer.
 
 ### Where the data blocks get their values
 A list can also name a data block: `01 <position> <length> <block> <byte>`, with the byte counted from 1.
@@ -214,11 +215,43 @@ and holds a pointer to the table of the next block. So `2C F0 01 01 28 17 00` re
 - Data blocks: 364 ms a row, 2.75 rows a second (measured).
 - Grouped memory reads: 250 ms a row, 4.0 rows a second (measured): RPM, then air mass and MAP together,
   then injection time, then one more request in turn.
-- One list: a list of n bytes takes 36 + 1.15 x (14 + n) ms, so about 85 ms for 30 bytes, or 12 rows a
-  second (calculated).
+- One list: 90 ms a row, 11.1 rows a second (measured with 29 bytes, 85 to 104 ms).
+
+### First log with the list (2026-12-23)
+434 rows in 39 s, free revving in neutral up to 3,736 rpm and 162 kPa, with no empty cells.
+
+- The ECU's tables gave these addresses: knock correction 0xC8DE, knock sensor voltage 0xF71C, ignition
+  cylinder 1 0xF482, closed loop flags 0xC4B1, knock window length 0xC491.
+- Air mass fits the engine: it gives a volumetric efficiency of about 0.6 at idle and 0.8 at 100 to
+  160 kPa. Idle values agree with the log made from memory reads.
+- `Ign` equals `Ign1` in 424 of 434 rows. The rest differ by up to 1.9 deg while the angle moves fast.
+- Each cylinder's knock noise follows its own knock energy (correlation of the changes 0.95 to 0.97)
+  and not that of the others (0.24 at most). So 0xC460 + n goes with 0xC8EA + 2n. Which cylinder is
+  which is still assumed.
+- The closed loop flag stayed 1, even at full throttle. In the log before, it went to 0 at times after
+  fuel cut. Do not rely on it yet.
+
+Knock correction was not 0 only after the four fast openings to full throttle. It looks like a preset
+reaction to the throttle (tip-in retard), not to knock:
+- It starts in the same row as the pedal or the one after, once at 28 kPa, where knock is not plausible.
+- It has the same steps each time: -6.7 then -8.6 deg at about 1,000 rpm, -6.0 then -7.8 at 2,350 rpm. It
+  then returns to 0 by about 3 deg a row.
+- The knock energies were normal when it started. Energies up to 13,760 with a gentle throttle gave no
+  correction.
+
+That does not show that there was no knock. One cylinder 2 reading was 20,493 during a stab, about six
+times its usual value.
+
+For a standalone ECU: do not put this correction in the base ignition map, take timing for that map from
+steady load only, and set up tip-in retard on its own.
+
+0xC8E0 to 0xC8E7 follow the knock correction in memory and were 0 whenever it was. They are logged as
+`KnkCorA` to `KnkCorD`, because they may be the correction of each cylinder. That is a guess. It is also
+possible that 0xC8DE is cylinder 1 and the next three are the others, as with the knock energy.
 
 ### Next steps
 1. Check speed (block 0x18 byte 1) while driving.
-2. Log with the list, and compare the row rate.
-3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+2. Log a steady full-throttle pull under load, to see the knock correction without a throttle stab.
+3. Log `KnkCorA` to `KnkCorD` with fast throttle openings, to see what they are.
+4. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.

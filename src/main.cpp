@@ -4,7 +4,7 @@
 // Core 1: Arduino loop - display and touch (never touches the K-line or SD card).
 // The two sides only share a small snapshot guarded by a spinlock, plus the mode and the
 // requests set by the touch buttons.
-// Send-logs mode pauses the K-line and turns on Wi-Fi, which is off at all other times.
+// Wi-Fi link mode pauses the K-line and turns on Wi-Fi, which is off at all other times.
 
 #include <Arduino.h>
 #include <OBD9141.h>
@@ -73,9 +73,10 @@ const char *const DEFAULT_PARAM_NAMES[] = {
 // fast value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
 const char *const BMW_FAST_PARAM_NAMES[] = {"RPM",      "MAP",      "AirMass", "InjTime",
                                             "KnockCor", "KnockLvl", "KnockV",  "Ign1"};
-const char *const BMW_TURN_PARAM_NAMES[] = {"KnockCor", "KnockLvl", "KnkLvl2", "KnkLvl3", "KnkLvl4",
-                                            "KnockV",   "KnockEn",  "KnkEn2",  "KnkEn3",  "KnkEn4",
-                                            "Ign",      "Ign1"};
+const char *const BMW_TURN_PARAM_NAMES[] = {"KnockCor", "KnkCorA",  "KnkCorB", "KnkCorC", "KnkCorD",
+                                            "KnockLvl", "KnkLvl2",  "KnkLvl3", "KnkLvl4", "KnockV",
+                                            "KnockEn",  "KnkEn2",   "KnkEn3",  "KnkEn4",  "Ign",
+                                            "Ign1"};
 constexpr uint8_t BMW_SLOW_EVERY = 5;
 constexpr uint8_t BMW_MAX_RESTARTS = 5; // of grouping, then only blocks until the next connection
 
@@ -161,7 +162,7 @@ constexpr uint32_t SD_SPI_HZ = 25000000; // lower (e.g. 10000000) if a card is u
 
 // ---- Wi-Fi ------------------------------------------------------------------
 //
-// Name of the network the logger makes in send-logs mode. Each unit makes up its own password
+// Name of the network the logger makes in Wi-Fi link mode. Each unit makes up its own password
 // the first time, keeps it, and shows it on screen.
 constexpr const char *WIFI_NAME = "K-Logger";
 
@@ -169,10 +170,10 @@ constexpr const char *WIFI_NAME = "K-Logger";
 // END OF USER SETTINGS
 // =============================================================================
 
-constexpr uint8_t MAX_LOG_PARAMS = 48;
+constexpr uint8_t MAX_LOG_PARAMS = 52;
 constexpr uint8_t MAX_SHOWN_PARAMS = 12; // what fits on screen
 constexpr size_t SD_BLOCK_SIZE = 4096;   // write to the card in multiples of 512
-constexpr size_t LOG_LINE_MAX = 560;     // 10 digits + 48 params * 11 chars
+constexpr size_t LOG_LINE_MAX = 600;     // 10 digits + 52 params * 11 chars
 
 template <typename T, size_t N> constexpr uint8_t countOf(const T (&)[N]) { return N; }
 
@@ -187,6 +188,8 @@ struct ParamList {
   const char *section; // in KCONFIG.TXT
   const PidCatalogEntry *catalog;
   uint8_t catalogSize;
+  const PickPage *pages; // of the parameter picker
+  uint8_t pageCount;
   const char *const *fastNames;
   uint8_t fastCount;
   const char *const *defaultNames;
@@ -201,10 +204,10 @@ struct ParamList {
   }
 };
 
-ParamList obdParams = {"[LOG]", PID_CATALOG, PID_CATALOG_SIZE,
+ParamList obdParams = {"[LOG]", PID_CATALOG, PID_CATALOG_SIZE, PID_PAGES, countOf(PID_PAGES),
                        FAST_PARAM_NAMES, countOf(FAST_PARAM_NAMES),
                        DEFAULT_PARAM_NAMES, countOf(DEFAULT_PARAM_NAMES)};
-ParamList bmwParams = {"[BMW]", BMW_CATALOG, BMW_CATALOG_SIZE,
+ParamList bmwParams = {"[BMW]", BMW_CATALOG, BMW_CATALOG_SIZE, BMW_PAGES, countOf(BMW_PAGES),
                        BMW_FAST_PARAM_NAMES, countOf(BMW_FAST_PARAM_NAMES),
                        BMW_DEFAULT_PARAM_NAMES, countOf(BMW_DEFAULT_PARAM_NAMES)};
 
@@ -239,7 +242,7 @@ uint8_t screenDecimals(const PidCatalogEntry *entry) {
 enum class LinkState : uint8_t { Connecting, Ok, Failed };
 
 // The unit boots into the log mode used last, see loadLogMode().
-enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog, SendLogs };
+enum class AppMode : uint8_t { Logging, Codes, BmwTest, BmwLog, WifiLink };
 
 bool isLogMode(AppMode mode) { return mode == AppMode::Logging || mode == AppMode::BmwLog; }
 
@@ -1097,7 +1100,7 @@ void enterMode(AppMode mode) {
     s.bmw = {};
   });
   static const char *const NAMES[] = {"logging", "code scan", "BMW test", "BMW logging",
-                                      "send logs"};
+                                      "Wi-Fi link"};
   Serial.printf("Mode: %s\n", NAMES[(uint8_t)mode]);
 }
 
@@ -1438,9 +1441,9 @@ void bmwTestMode() {
 // Leaves the K-line alone until the user picks another mode. The ECU drops the link meanwhile, so
 // it must be set up again after.
 void waitWhileSendingLogs() {
-  enterMode(AppMode::SendLogs);
+  enterMode(AppMode::WifiLink);
   updateShared([](SharedState &s) { s.link = LinkState::Connecting; });
-  while (appMode == AppMode::SendLogs) {
+  while (appMode == AppMode::WifiLink) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
@@ -1542,7 +1545,7 @@ void loggerTask(void *) {
       bmwLogMode();
       continue;
     }
-    if (wanted == AppMode::SendLogs) {
+    if (wanted == AppMode::WifiLink) {
       waitWhileSendingLogs();
       continue;
     }
@@ -1660,7 +1663,7 @@ void sdMonitorTask(void *) {
   }
 }
 
-// ------------------------------------------------------------- send logs ----
+// ------------------------------------------------------------- Wi-Fi link ---
 
 // Returns this unit's Wi-Fi password, making one up the first time. Wi-Fi must be on already:
 // the radio is what makes esp_random() truly random.
@@ -1703,7 +1706,7 @@ FirmwareUpdateHooks firmwareHooks() {
     updateShared([](SharedState &s) { s.transfer.update.percent = 0; });
     return true;
   };
-  hooks.allowed = [] { return appMode == AppMode::SendLogs; };
+  hooks.allowed = [] { return appMode == AppMode::WifiLink; };
   hooks.onProgress = [](uint8_t percent) {
     updateShared([&](SharedState &s) { s.transfer.update.percent = percent; });
   };
@@ -1730,7 +1733,7 @@ bool startTransfer() {
   LogServerHooks hooks = {};
   hooks.cardMutex = sdMutex;
   hooks.cardReady = [] {
-    return appMode == AppMode::SendLogs && !logFile && snapshot().sdMounted;
+    return appMode == AppMode::WifiLink && !logFile && snapshot().sdMounted;
   };
   hooks.onSend = [](const char *fileName, SendState state) {
     if (state != SendState::Sending) {
@@ -1841,7 +1844,7 @@ void transferTask(void *) {
   bool on = false;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(50));
-    bool wanted = appMode == AppMode::SendLogs;
+    bool wanted = appMode == AppMode::WifiLink;
     if (wanted && !on) {
       on = true;
       if (!startTransfer()) {
@@ -1887,15 +1890,19 @@ constexpr int16_t MENU_ITEM_Y = BODY_Y + 4;
 constexpr int16_t MENU_ITEM_H = 41;
 constexpr int16_t MENU_ITEM_PITCH = 44;
 
-// Parameter picker: a grid of catalog entries, in pages if they do not all fit.
+// Parameter picker: a titled grid of catalog entries, in the pages listed with the catalog.
 constexpr uint8_t PICK_COLS = 3;
 constexpr uint8_t PICK_ROWS = 6;
-constexpr int16_t PICK_Y = STATUS_H + 2;
+constexpr int16_t PICK_TITLE_H = 18;
+constexpr int16_t PICK_Y = STATUS_H + 2 + PICK_TITLE_H;
 constexpr int16_t PICK_W = SCREEN_W / PICK_COLS;
-constexpr int16_t PICK_H = 35;
+constexpr int16_t PICK_H = 32;
 constexpr uint8_t PICK_PER_PAGE = PICK_COLS * PICK_ROWS;
 static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS && BMW_CATALOG_SIZE <= MAX_LOG_PARAMS,
               "every parameter must be loggable at once");
+static_assert(pagesHold(PID_PAGES, PID_CATALOG_SIZE, PICK_PER_PAGE) &&
+                  pagesHold(BMW_PAGES, BMW_CATALOG_SIZE, PICK_PER_PAGE),
+              "the picker's pages must list every parameter once, without overfilling a page");
 static_assert(MENU_ITEM_Y + 5 * MENU_ITEM_PITCH + MENU_ITEM_H <= 320, "menu is too tall");
 static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlaps the buttons");
 
@@ -1903,7 +1910,7 @@ static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlap
 constexpr int16_t CODES_GRID_Y = 100;
 constexpr uint8_t CODES_PER_PAGE = 8;
 
-// Send logs: a heading, a QR code, and two lines of text.
+// Wi-Fi link: a heading, a QR code, and two lines of text.
 constexpr int16_t QR_SIZE = 116; // 4 pixels per module for up to 53 characters
 constexpr int16_t QR_MARGIN = 16; // scanners need 4 white modules around the code
 constexpr int16_t QR_Y = 74;
@@ -1932,7 +1939,7 @@ void drawStatus(const SharedState &s) {
 
   const char *linkText = "CONNECTING...";
   uint16_t linkColor = C_WARN;
-  if (appMode == AppMode::SendLogs) {
+  if (appMode == AppMode::WifiLink) {
     linkText = "PAUSED";
     linkColor = C_DIM;
   } else if (s.link == LinkState::Ok) {
@@ -2042,11 +2049,11 @@ void drawMenu(bool logging) {
                : isBmwMode(mode) ? "Choose what BMW logging logs"
                                  : "Choose what is logged",
                logging ? C_BTN_DISABLED : C_BTN_MENU);
-  const bool sending = mode == AppMode::SendLogs;
-  drawMenuItem(4, "SEND LOGS",
+  const bool sending = mode == AppMode::WifiLink;
+  drawMenuItem(4, "WIFI LINK",
                sending   ? "Current mode"
                : logging ? "Stop logging first"
-                         : "To a phone, over Wi-Fi",
+                         : "Logs and updates by phone",
                sending   ? C_BTN_OFF
                : logging ? C_BTN_DISABLED
                          : C_BTN_MENU);
@@ -2078,11 +2085,18 @@ void openParamPicker() {
   screen = Screen::Params;
 }
 
-uint8_t pickPageCount() { return (pickList->catalogSize + PICK_PER_PAGE - 1) / PICK_PER_PAGE; }
+// Catalog index of the first parameter on the page being shown.
+uint8_t pickPageStart() {
+  uint8_t start = 0;
+  for (uint8_t i = 0; i < pickPage; i++) {
+    start += pickList->pages[i].count;
+  }
+  return start;
+}
 
 // SAVE, CANCEL and, if there is more than one page, a button for the next page.
 void drawPickerButtons() {
-  const uint8_t pages = pickPageCount();
+  const uint8_t pages = pickList->pageCount;
   char next[12];
   snprintf(next, sizeof(next), "%u/%u >", pickPage + 1, pages);
   const char *const labels[] = {"SAVE", "CANCEL", next};
@@ -2101,13 +2115,18 @@ void drawPickerButtons() {
 }
 
 void drawParamPicker() {
+  const PickPage &page = pickList->pages[pickPage];
+  const uint8_t start = pickPageStart();
   lcd.setFont(&fonts::Font2);
   lcd.setTextDatum(lgfx::middle_center);
+  lcd.fillRect(0, PICK_Y - PICK_TITLE_H, SCREEN_W, PICK_TITLE_H, C_BG);
+  lcd.setTextColor(C_TEXT);
+  lcd.drawString(page.title, SCREEN_W / 2, PICK_Y - PICK_TITLE_H / 2);
   for (uint8_t cell = 0; cell < PICK_PER_PAGE; cell++) {
-    const uint8_t i = pickPage * PICK_PER_PAGE + cell;
+    const uint8_t i = start + cell;
     int16_t x = (cell % PICK_COLS) * PICK_W;
     int16_t y = PICK_Y + (cell / PICK_COLS) * PICK_H;
-    if (i >= pickList->catalogSize) {
+    if (cell >= page.count) {
       lcd.fillRect(x, y, PICK_W, PICK_H, C_BG); // left over from a fuller page
       continue;
     }
@@ -2538,7 +2557,7 @@ void renderIfChanged() {
     renderCodes(s);
   } else if (mode == AppMode::BmwTest) {
     renderBmwTest(s);
-  } else if (mode == AppMode::SendLogs) {
+  } else if (mode == AppMode::WifiLink) {
     renderTransfer(s);
   } else {
     renderLogging(s);
@@ -2691,7 +2710,7 @@ void handleTap(int32_t x, int32_t y) {
     }
     return;
   }
-  if (appMode == AppMode::SendLogs && s.transfer.update.state == UpdateState::Installing) {
+  if (appMode == AppMode::WifiLink && s.transfer.update.state == UpdateState::Installing) {
     return;
   }
 
@@ -2723,11 +2742,11 @@ void handleTap(int32_t x, int32_t y) {
       }
       break;
     case 4:
-      if (appMode == AppMode::SendLogs) {
+      if (appMode == AppMode::WifiLink) {
         screen = Screen::Mode;
       } else if (!loggingActive(snapshot())) {
         modeBeforeSending = appMode;
-        selectMode(AppMode::SendLogs);
+        selectMode(AppMode::WifiLink);
       }
       break;
     case 5:
@@ -2736,7 +2755,7 @@ void handleTap(int32_t x, int32_t y) {
     }
   } else if (screen == Screen::Params) {
     if (onButton) {
-      const uint8_t pages = pickPageCount();
+      const uint8_t pages = pickList->pageCount;
       const uint8_t button = x / (SCREEN_W / (pages > 1 ? 3 : 2));
       if (button == 1) {
         screen = Screen::Mode;
@@ -2747,10 +2766,11 @@ void handleTap(int32_t x, int32_t y) {
         saveParamPicker();
       }
     } else if (y >= PICK_Y && y < PICK_Y + PICK_ROWS * PICK_H) {
-      uint8_t i = pickPage * PICK_PER_PAGE + (y - PICK_Y) / PICK_H * PICK_COLS +
-                  min<int32_t>(x / PICK_W, PICK_COLS - 1);
-      if (i < pickList->catalogSize) {
-        picked[i] = !picked[i];
+      const uint8_t cell =
+          (y - PICK_Y) / PICK_H * PICK_COLS + min<int32_t>(x / PICK_W, PICK_COLS - 1);
+      if (cell < pickList->pages[pickPage].count) {
+        bool &p = picked[pickPageStart() + cell];
+        p = !p;
         pickRevision++;
       }
     }
@@ -2779,7 +2799,7 @@ void handleTap(int32_t x, int32_t y) {
     if (onButton && s.bmw.state == BmwState::Done) {
       bmwTestRequested = true;
     }
-  } else if (appMode == AppMode::SendLogs) {
+  } else if (appMode == AppMode::WifiLink) {
     if (onButton && s.transfer.update.state == UpdateState::Ready) {
       if (!leftHalf) {
         claimUpdate({UpdateState::Ready}, UpdateState::None);
@@ -2825,10 +2845,10 @@ constexpr Rgb LED_YELLOW = {255, 200, 0}; // no SD card
 constexpr Rgb LED_AMBER = {255, 60, 0};   // armed: K-line up, logging not started
 constexpr Rgb LED_GREEN = {0, 255, 0};    // logging
 constexpr Rgb LED_BLUE = {0, 0, 255};     // code scan or BMW test, ECU answering
-constexpr Rgb LED_CYAN = {0, 255, 255};   // send-logs mode
+constexpr Rgb LED_CYAN = {0, 255, 255};   // Wi-Fi link mode
 
 Rgb indicatorColor(const SharedState &s) {
-  if (appMode == AppMode::SendLogs) {
+  if (appMode == AppMode::WifiLink) {
     return LED_CYAN;
   }
   if (s.link != LinkState::Ok) {
