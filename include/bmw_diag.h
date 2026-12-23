@@ -25,7 +25,6 @@ constexpr uint8_t KWP_READ_MEMORY = 0x23;   // with a 3-byte address and a lengt
 constexpr uint8_t KWP_OPEN_SESSION = 0x10;
 constexpr uint8_t KWP_CLOSE_SESSION = 0x20;
 constexpr uint8_t KWP_DEFINE_LIST = 0x2C;   // which values a block of our own holds
-constexpr uint8_t KWP_TIMING = 0x83;        // with one of BmwTiming
 constexpr uint8_t KWP_NEGATIVE = 0x7F;
 constexpr uint8_t KWP_PENDING = 0x78;       // "still working on it, wait for another reply"
 
@@ -75,14 +74,11 @@ constexpr BmwBlock BMW_BLOCKS[] = {
 };
 constexpr uint8_t BMW_BLOCK_COUNT = sizeof(BMW_BLOCKS) / sizeof(BMW_BLOCKS[0]);
 
-// Settings test. The other sessions the EDIABAS file lists are for the factory and for programming.
-constexpr uint8_t BMW_SESSIONS[] = {0x81, 0x86}; // standard, development
-enum BmwTiming : uint8_t { TIMING_LIMITS = 0, TIMING_DEFAULTS = 1, TIMING_IN_USE = 2, TIMING_SET = 3 };
-constexpr uint8_t BMW_TIMING_VALUES = 5; // the first is the ECU's shortest wait before a reply
+// A data block of our own, which exists only during a session. See bmw_list.h.
 constexpr uint8_t BMW_OWN_BLOCK = 0xF0;
-constexpr uint8_t BMW_SPEED_BLOCKS[] = {0x14, 0x16, 0x18, 0x19};
-constexpr uint8_t BMW_SPEED_ROUNDS = 10;
-constexpr uint8_t BMW_SPEED_MAX_FAILURES = 3;
+constexpr uint8_t BMW_STANDARD_SESSION = 0x81;
+enum BmwListAction : uint8_t { LIST_FROM_BLOCK = 1, LIST_FROM_MEMORY = 3, LIST_CLEAR = 4 };
+constexpr uint8_t BMW_LIST_TEST_READS = 40;
 
 // Memory test: checks where in RAM the ECU keeps the values that the data blocks report. Each round
 // reads a block and then the places that seem to hold the same values, close together in time.

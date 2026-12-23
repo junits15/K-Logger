@@ -17,6 +17,7 @@
 #include <initializer_list>
 
 #include "bmw_diag.h"
+#include "bmw_list.h"
 #include "bmw_params.h"
 #include "board.h"
 #include "dtc.h"
@@ -62,21 +63,29 @@ const char *const DEFAULT_PARAM_NAMES[] = {
 
 // ---- BMW logging ------------------------------------------------------------
 //
-// The same idea for BMW LOGGING mode, using the names in include/bmw_params.h. The ECU sends
-// values in blocks, one block per request, so what costs time is the number of different blocks.
-// A block is read every pass if any logged value in it is fast.
+// The same idea for BMW LOGGING mode, using the names in include/bmw_params.h. Values with a known
+// memory address come together in one list, every pass, whether they are named here or not (see
+// include/bmw_list.h). The others need a data block, one request each:
+// - a block with a fast value is read on every BMW_FAST_BLOCK_EVERY-th pass, and
+// - the other blocks take turns, one on every BMW_SLOW_BLOCK_EVERY-th pass.
+// If the ECU does not accept the list, blocks are read as in normal logging: those with a fast
+// value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
 const char *const BMW_FAST_PARAM_NAMES[] = {"RPM",      "MAP",      "AirMass", "InjTime",
                                             "KnockCor", "KnockLvl", "KnockV",  "Ign1"};
+constexpr uint8_t BMW_FAST_BLOCK_EVERY = 2;
+constexpr uint8_t BMW_SLOW_BLOCK_EVERY = 10;
+constexpr uint8_t BMW_LIST_MAX_RESTARTS = 5; // then only blocks, until the link is set up again
 
 // Used until the [BMW] section of KCONFIG.TXT lists something else.
 const char *const BMW_DEFAULT_PARAM_NAMES[] = {
-    "RPM", "MAP", "AirMass", "InjTime", "KnockCor", "KnockLvl", "Ign1", "LAMBDA", // fast
-    "Load", "Cool", "IAT", "Speed", "LAMBDA_V", "AFR", "Ign2", "Ign3", "Ign4",    // free
-    "ThrDeg", "Pedal", "STFT1", "ClLoop",                                         // some slow
+    "RPM", "MAP", "AirMass", "InjTime", "Ign", "KnockCor", // the first 12 are on the screen
+    "KnockLvl", "KnkLvl2", "KnkLvl3", "KnkLvl4", "LAMBDA", "Load",
+    "Cool", "IAT", "Pedal", "LAMBDA_V", "AFR", "Ign1", "Ign2", "Ign3", "Ign4",
+    "Speed", "ThrDeg", "STFT1", "ClLoop", // these need slow blocks
 };
 
-// Quiet time in ms before each request. Starts with none, which a 2006 R53 accepts. If reads keep failing, it is lengthened
-// until the next reboot, up to the 20 ms that BMW's own software uses.
+// Quiet time in ms before each request. Starts with none, which a 2006 R53 accepts. If reads keep
+// failing, it is lengthened until the next reboot, up to the 20 ms that BMW's own software uses.
 constexpr uint8_t BMW_FAST_GAP_MS = 0;
 constexpr uint8_t BMW_SAFE_GAP_MS = 20;
 
@@ -156,10 +165,10 @@ constexpr const char *WIFI_NAME = "K-Logger";
 // END OF USER SETTINGS
 // =============================================================================
 
-constexpr uint8_t MAX_LOG_PARAMS = 44;
+constexpr uint8_t MAX_LOG_PARAMS = 48;
 constexpr uint8_t MAX_SHOWN_PARAMS = 12; // what fits on screen
 constexpr size_t SD_BLOCK_SIZE = 4096;   // write to the card in multiples of 512
-constexpr size_t LOG_LINE_MAX = 512;     // 10 digits + 44 params * 11 chars
+constexpr size_t LOG_LINE_MAX = 560;     // 10 digits + 48 params * 11 chars
 
 template <typename T, size_t N> constexpr uint8_t countOf(const T (&)[N]) { return N; }
 
@@ -843,6 +852,36 @@ struct PassResult {
   uint8_t good;      // ... and answered correctly
 };
 
+BmwList bmwList;
+std::atomic<bool> bmwListStale{false}; // the choice of parameters changed
+
+// With the list in use: the data block to read on this pass, or 0 for none.
+uint8_t bmwBlockDue(const ParamList &list, uint32_t passIndex) {
+  const bool fast = passIndex % BMW_FAST_BLOCK_EVERY == 0;
+  if (!fast && passIndex % BMW_SLOW_BLOCK_EVERY != 1) {
+    return 0;
+  }
+  uint8_t blocks[MAX_LOG_PARAMS];
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < list.count; i++) {
+    const uint8_t block = list.pids[i]->block;
+    if (!block || block == BMW_OWN_BLOCK || bmwList.has(list.pids[i]) ||
+        memchr(blocks, block, count)) {
+      continue;
+    }
+    bool isFast = false;
+    for (uint8_t j = 0; j < list.count && !isFast; j++) {
+      isFast = list.pids[j]->block == block && !bmwList.has(list.pids[j]) &&
+               isFastParam(list, list.pids[j]);
+    }
+    if (isFast == fast) {
+      blocks[count++] = block;
+    }
+  }
+  return count ? blocks[passIndex / (fast ? BMW_FAST_BLOCK_EVERY : BMW_SLOW_BLOCK_EVERY) % count]
+               : 0;
+}
+
 // Reads every parameter due on this pass and logs one row.
 PassResult pollOnce(uint32_t passIndex) {
   ParamLock params;
@@ -855,6 +894,14 @@ PassResult pollOnce(uint32_t passIndex) {
   const uint8_t slot = passIndex % SLOW_POLL_DIVIDER;
   uint32_t lambdaMilliVolts = 0;
   bool lambdaRead = false;
+
+  const bool useList = runMode == AppMode::BmwLog && bmwList.active();
+  const uint8_t blockDue = useList ? bmwBlockDue(list, passIndex) : 0;
+  if (useList) {
+    static BmwExchange x; // too big for the task stack
+    result.attempted++;
+    result.good += bmwList.read(Serial1, x, bmwGapMs, BMW_LOG_TIMEOUT_MS);
+  }
 
   for (uint8_t i = 0; i < list.count; i++) {
     const PidCatalogEntry *entry = list.pids[i];
@@ -869,7 +916,13 @@ PassResult pollOnce(uint32_t passIndex) {
       lastValue[i] = analogValue(entry, lambdaMilliVolts);
       lastValid[i] = true;
       fresh = true;
-    } else if (entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
+    } else if (useList && bmwList.has(entry)) {
+      fresh = true;
+      lastValid[i] = bmwList.value(entry, lastValue[i]);
+    } else if (entry->block == BMW_OWN_BLOCK) {
+      lastValid[i] = false; // only the list has it
+    } else if (useList ? entry->block == blockDue
+                       : entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
       const uint8_t before = bmw.count;
       const BmwPass::Block &b = readBmwBlock(bmw, entry->block);
       if (bmw.count != before) { // count each request once, not each value
@@ -878,7 +931,7 @@ PassResult pollOnce(uint32_t passIndex) {
       }
       fresh = true;
       lastValid[i] = b.ok && bmwDecode(entry, b.payload, b.len, lastValue[i]);
-    } else if (list.slot[i] == EVERY_PASS || list.slot[i] == slot) {
+    } else if (!entry->block && (list.slot[i] == EVERY_PASS || list.slot[i] == slot)) {
       // The UART read blocks in FreeRTOS while waiting for the ECU, so no extra yield is needed.
       result.attempted++;
       fresh = true;
@@ -1140,75 +1193,50 @@ private:
   bool ok_ = true;
 };
 
-// Asks the ECU to identify itself, reads every known data block, then measures how fast the most
-// wanted blocks can be read. Saves the raw messages. Stops early if the user leaves the mode.
-// Reads the main blocks over and over and reports how long it took.
-void bmwSpeedTest(BmwReport &file, BmwExchange &x, const char *name) {
-  uint16_t good = 0, asked = 0;
-  const uint32_t start = millis();
-  for (uint8_t i = 0; i < BMW_SPEED_ROUNDS * sizeof(BMW_SPEED_BLOCKS); i++) {
-    const uint8_t read[] = {KWP_READ_BLOCK, BMW_SPEED_BLOCKS[i % sizeof(BMW_SPEED_BLOCKS)]};
-    bmwExchange(Serial1, read, sizeof(read), BMW_FAST_GAP_MS, x);
-    asked++;
-    good += x.result == BmwResult::Ok;
-    if (asked - good >= BMW_SPEED_MAX_FAILURES) {
-      break;
-    }
-  }
-  file.text.printf("Speed, %s: %u of %u reads OK in %lu ms\n", name, good, asked,
-                   (unsigned long)(millis() - start));
-}
-
-// Tries the temporary settings that could make logging faster, in each session. Only runs with the
-// engine off, and always puts the defaults back.
-template <typename Publish, typename Left>
-void bmwSettingsTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish publish, Left left) {
+// Tries the value list that BMW logging uses (see include/bmw_list.h) with every value it can hold,
+// and whether the ECU also takes values from its data blocks. Only runs with the engine off.
+template <typename Left>
+void bmwListTest(BmwReport &file, BmwExchange &x, Left left) {
   auto ask = [&](const char *name, std::initializer_list<uint8_t> request) {
     bmwExchange(Serial1, request.begin(), request.size(), BMW_REQUEST_GAP_MS, x);
     bmwPrintExchange(file.text, name, x);
     bmwPrintExchange(Serial, name, x);
     return x.result == BmwResult::Ok;
   };
-  auto readTiming = [&](const char *name, BmwTiming which, uint8_t *values) {
-    if (!ask(name, {KWP_TIMING, which}) || x.rxLen != 7 + BMW_TIMING_VALUES) {
-      return false;
-    }
-    memcpy(values, x.rx + 6, BMW_TIMING_VALUES);
-    return true;
-  };
 
-  file.text.println("\nSettings test, engine off");
-  for (uint8_t session : BMW_SESSIONS) {
-    const bool engineOff = ask("Engine check", {KWP_READ_BLOCK, 0x18}) && !x.rx[8] && !x.rx[9];
-    if (left() || !engineOff) {
-      break;
-    }
-    if (ask(session == 0x81 ? "Open standard session" : "Open development session",
-            {KWP_OPEN_SESSION, session})) {
-      bmwSpeedTest(file, x, "default timing");
-
-      // A list of our own, holding the two bytes that seem to be MAP.
-      if (ask("Define own block", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, 0x03, 1, 2, 0x00, 0xC9, 0xB8})) {
-        ask("Read own block", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
-        ask("Clear own block", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, 0x04});
-      }
-
-      uint8_t limits[BMW_TIMING_VALUES], used[BMW_TIMING_VALUES];
-      const bool known = readTiming("Timing limits", TIMING_LIMITS, limits) &&
-                         readTiming("Timing in use", TIMING_IN_USE, used);
-      if (known && limits[0] < used[0]) {
-        // Only the wait changes, and only to a value the ECU says it allows.
-        ask("Set shortest wait", {KWP_TIMING, TIMING_SET, limits[0], used[1], used[2], used[3],
-                                  used[4]});
-        bmwSpeedTest(file, x, "shortest wait");
-        ask("Set default timing", {KWP_TIMING, TIMING_DEFAULTS});
-      }
-      ask("Close session", {KWP_CLOSE_SESSION});
-    }
-    t.step++;
-    publish();
+  file.text.println("\nValue list test, engine off");
+  ask("Open session", {KWP_OPEN_SESSION, BMW_STANDARD_SESSION});
+  // Bytes 9 to 14 of block 16 are settings that never change, so they show how the ECU counts.
+  if (ask("List from block 16", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, 6, 0x16, 9})) {
+    ask("Read list", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
+    ask("Add from block 14", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 2, 13, 0x14, 1});
+    ask("Read list", {KWP_READ_BLOCK, BMW_OWN_BLOCK});
+    ask("Read block 14", {KWP_READ_BLOCK, 0x14});
   }
-  bmwSpeedTest(file, x, "after the settings test");
+  if (left()) {
+    ask("Clear list", {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR});
+    ask("Close session", {KWP_CLOSE_SESSION});
+    return;
+  }
+
+  const PidCatalogEntry *all[BMW_CATALOG_SIZE];
+  for (uint8_t i = 0; i < BMW_CATALOG_SIZE; i++) {
+    all[i] = &BMW_CATALOG[i];
+  }
+  bmwList.plan(all, BMW_CATALOG_SIZE);
+  bmwList.start(Serial1, x);
+  bmwList.describe(file.text);
+  if (!bmwList.active()) {
+    return;
+  }
+  uint8_t good = 0;
+  const uint32_t start = millis();
+  for (uint8_t i = 0; i < BMW_LIST_TEST_READS && bmwList.active(); i++) {
+    good += bmwList.read(Serial1, x, BMW_FAST_GAP_MS, BMW_REPLY_TIMEOUT_MS);
+  }
+  file.text.printf("Speed: %u of %u list reads OK in %lu ms\n", good, BMW_LIST_TEST_READS,
+                   (unsigned long)(millis() - start));
+  bmwList.stop(Serial1, x);
 }
 
 // One read of the memory test, added to the report with its time.
@@ -1260,6 +1288,9 @@ void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish pub
   t.revs = false;
 }
 
+// Asks the ECU to identify itself and reads every known data block. Then, with the engine off, it
+// tests the value list; with the engine running, it compares memory with the blocks. Saves the raw
+// messages. Stops early if the user leaves the mode.
 void runBmwTest() {
   static BmwExchange x; // too big for the task stack
   BmwReport file;
@@ -1313,8 +1344,9 @@ void runBmwTest() {
     t.steps += BMW_MEMORY_ROUNDS;
     bmwMemoryTest(file, x, t, publish, left);
   } else if (t.blocks && !left()) {
-    t.steps += sizeof(BMW_SESSIONS);
-    bmwSettingsTest(file, x, t, publish, left);
+    t.steps++;
+    publish();
+    bmwListTest(file, x, left);
   }
   if (left()) {
     if (file.fileName()[0]) {
@@ -1364,7 +1396,18 @@ void waitWhileSendingLogs() {
   }
 }
 
-// Logs values from the ECU's BMW data blocks until the user picks another mode.
+// Sets up the list for the chosen parameters. Without it, logging goes on with data blocks.
+void startBmwList(BmwExchange &x) {
+  {
+    ParamLock lock;
+    bmwListStale = false;
+    bmwList.plan(bmwParams.pids, bmwParams.count);
+  }
+  bmwList.start(Serial1, x);
+  bmwList.describe(Serial);
+}
+
+// Logs BMW values from the engine ECU until the user picks another mode.
 void bmwLogMode() {
   static BmwExchange x; // too big for the task stack
   enterMode(AppMode::BmwLog);
@@ -1386,14 +1429,26 @@ void bmwLogMode() {
       continue;
     }
     Serial.println("BMW: link ESTABLISHED");
+    startBmwList(x);
     updateShared([](SharedState &s) { s.link = LinkState::Ok; });
 
     memset(lastValid, 0, sizeof(lastValid));
     uint8_t badPasses = 0;
     uint32_t passIndex = 0;
     RateMeter rate;
+    uint8_t listRestarts = 0;
+    bool listInUse = bmwList.active();
     while (appMode == AppMode::BmwLog && badPasses < MAX_BAD_PASSES) {
       applyLoggingRequest();
+      const bool dropped = listInUse && !bmwList.active(); // for example if the key was turned
+      if (bmwListStale || (dropped && listRestarts < BMW_LIST_MAX_RESTARTS)) {
+        listRestarts += dropped;
+        startBmwList(x);
+      } else if (bmwList.needsRunningCheck() && !snapshot().logging) { // it would leave a gap
+        bmwList.check(Serial1, x);
+        bmwList.describe(Serial);
+      }
+      listInUse = bmwList.active();
       PassResult r = pollOnce(passIndex++);
       badPasses = r.attempted > 0 && r.good == 0 ? badPasses + 1 : 0;
       vTaskDelay(1); // lets the idle task run (watchdog)
@@ -1402,6 +1457,9 @@ void bmwLogMode() {
     if (badPasses >= MAX_BAD_PASSES) {
       handleLinkLost();
     }
+  }
+  if (bmwList.active()) {
+    bmwList.stop(Serial1, x);
   }
   applyLoggingRequest(); // closes a log that was open when the mode changed
 }
@@ -2020,6 +2078,7 @@ void applyPickedParams() {
   memcpy(pickList->pids, next, count * sizeof(next[0]));
   pickList->count = count;
   buildPollSchedule(*pickList);
+  bmwListStale = true;
   memset(lastValid, 0, sizeof(lastValid)); // readings belong to the old positions
   updateShared([](SharedState &s) { memset(s.valid, 0, sizeof(s.valid)); });
 }

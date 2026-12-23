@@ -141,8 +141,8 @@ Places that fit the data blocks at engine off, warm idle and about 2,100 rpm, wi
 | 0xC460-0xC463 | 1 each | Knock noise level, one per cylinder |
 | 0xC8EA-0xC8F1 | 2 each | Knock energy, one per cylinder |
 
-These are candidates from three snapshots, not proven. BMW TEST now checks them with changing revs. The
-knock correction was 0 throughout, so its place is unknown.
+These came from three snapshots. See below for the check with changing revs. The knock correction was 0
+throughout, so its place is unknown.
 
 A read costs about 36 ms of waiting plus 18 ms of framing before any data, so scattered values are not
 much cheaper than blocks. The best mix found is block 0x14, 0xC9AC-0xC9B9 (air mass and MAP), and RPM and
@@ -151,10 +151,45 @@ injection time on their own: about 250 ms, or 4 rows a second, against 2.75 meas
 The closed loop flag is confirmed: it changed from 0 to 1 in a log at the moment the short term trim
 left 0 and the wideband reading moved to 1.0.
 
+### Memory places checked with changing revs (2026-12-23)
+35 rounds between 809 and 2,818 rpm. 490 of 490
+reads worked.
+
+| Address | Value | Fit |
+| --- | --- | --- |
+| 0xC950 | Engine speed | correlation 0.9998 |
+| 0xC9B8 | MAP | correlation 0.995 |
+| 0xC73C | Air mass | same in 27 of 35 rounds |
+| 0xCBAC | Injection time | correlation 0.989, the best of the candidates |
+| 0xC40F | Load | same in 28 of 35 |
+| 0xC416 | Ignition angle for all cylinders | same in 27 of 35 |
+| 0xC418 | Ignition set point, as 0.375 x raw - 23.625 | same in 32 of 35 |
+| 0xC460 | Knock noise, block 0x14 byte 8 | correlation 0.66; the other three about 0 |
+
+So block 0x14 reports the knock noise of one cylinder only, taken to be cylinder 1. 0xC460 to 0xC463 and
+0xC8EA to 0xC8F1 are taken to be cylinders 1, 3, 4, 2, the firing order. That order is not proven.
+
+These fit their blocks in all three snapshots, but have not been checked with changing revs: MAP_UP 0xE4BE,
+coolant 0xC580, intake air 0xC583, pedal 0xC56B, battery 0xC5EF, set points for throttle 0xCB8E, MAP
+0xCB90 and MAP_UP 0xCB92, applied trims 0xC926 (multiplicative) and 0xC928 (additive).
+
+### A list of our own (service 0x2C, 2026-12-23)
+Engine off, the ECU opened both the standard (0x81) and the development (0x86) session. In each it took
+`2C F0 03 01 02 00 C9 B8` (two bytes from memory as block 0xF0), returned them for `21 F0`, and cleared
+the list with `2C F0 04`. The timing service (0x83) stayed refused with 0x80, so the wait before a reply
+cannot be shortened. Reads took the same time during and after the test.
+
+Only one value was tried. BMW logging now lists all values it can (`include/bmw_list.h`). Not known yet:
+- how many values fit, and whether the fourth byte counts values or bytes. The code tries both.
+- whether a list can hold bytes of a data block (`2C F0 01 ...`). BMW TEST tries it. If so, the knock
+  correction could join the list, for about 12 rows a second.
+
+Expected times: a list of n bytes takes 36 + 1.15 x (14 + n) ms, so 73 ms for the 18 bytes of the
+default list. With block 0x14 on every second row and a slow block on every tenth, a row takes about
+118 ms.
+
 ### Next steps
 1. Check speed (block 0x18 byte 1) while driving.
-2. Go faster. The wait before each reply is the main limit. BMW TEST tries, with the engine off, a
-   standard (0x81) and a development (0x86) session, the shortest wait the ECU allows, and a list of
-   values of our own (service 0x2C). Any of these may be refused.
+2. Run BMW TEST with the engine off to measure the full list, then log and compare the row rate.
 3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.

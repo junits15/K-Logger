@@ -22,6 +22,10 @@ struct PidCatalogEntry {
   float offset = 0;
   uint8_t decimals = 0; // kept in the log; the screen shows one fewer
   uint8_t mask = 0;     // set for on/off flags
+  uint16_t ram = 0;     // where the ECU's memory holds it, if known (see bmw_list.h)
+  bool ramNoisy = false; // changes with every spark, so it can't be compared with its block
+
+  bool ramOnly() const { return ram && first == 0xFF; }
 };
 
 // Pseudo-PIDs for the external lambda sensor, measured on GPIO35 (see board.h), not the K-line.

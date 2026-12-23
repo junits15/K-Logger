@@ -69,20 +69,33 @@ started into. Switching to another mode stops and closes the current log.
 ### BMW logging mode
 
 Works like normal logging, with its own parameter list, but reads the engine ECU over BMW's own
-protocol on the same wiring. It takes about 6 seconds to connect, because the ECU has to end its
-OBD session first. It only reads; it changes nothing in the ECU. Made for a 2006 R53.
+protocol on the same wiring. It takes about 10 seconds to connect: the ECU has to end its OBD session
+first, and then the values are set up and checked. Nothing is stored in the ECU. Made for a 2006 R53.
 The decoding matches BMW's ISTA software in every reading of a capture from that car.
 
-The ECU sends values in blocks, so the rate depends on how many blocks are read, not how many
-values. The default list reads five blocks every pass: engine speed, manifold pressure, air mass,
-injection time, knock and ignition angles all come with them. Each block
-takes about 70 ms on the car, half of it the ECU's own waiting time, so expect about 2.75 rows
-a second. Leaving out everything that needs a block (see
-[include/bmw_params.h](include/bmw_params.h)) makes it faster.
+The ECU waits about 36 ms before every reply, so the logger has it send most values together, in one
+temporary list. The ECU forgets the list when you leave the mode or turn the ignition off. The
+default parameters should give 8 to 9 rows a second (calculated, not yet measured):
+
+- **New in every row:** the values in the list. These have a memory address in
+  [include/bmw_params.h](include/bmw_params.h).
+- **New in every second row:** **KnockCor**, **KnockV** and **Ign1** to **Ign4**. Without them, expect about
+  12 rows a second.
+- **New every few seconds:** all others, such as **Speed**, **ThrDeg**, **STFT1** and **ClLoop**. They take
+  turns, so each one you add makes the others slower, not the rows.
+
+The memory addresses fit one ECU software version. Before using a value, the logger compares it with
+the same value in the ECU's normal data blocks, and reads the block instead if they differ. If the ECU
+does not accept the list at all, everything comes from blocks, at about 2.75 rows a second. The knock
+levels and **Ign** can't be checked this way, and without the list their columns are empty.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
 - **KnockCor** is the ignition correction for knock. Negative means timing was pulled.
-- **KnockLvl** is the background noise level, not a count of knocks.
+- **KnockLvl** is the background noise level of cylinder 1, not a count of knocks. **KnkLvl2** to
+  **KnkLvl4** are the other cylinders. Which of them is which follows the firing order, and is assumed.
+- **KnockEn** and **KnkEn2** to **KnkEn4** are the knock energy, in the same cylinder order.
+- **Ign** is the ignition angle common to all cylinders. **Ign1** to **Ign4** are the angle of each. No
+  knock has been logged yet, so it is not known whether **Ign** includes the knock correction.
 - **ClLoop** is 1 when the ECU corrects the fuelling from its O2 sensor (closed loop).
 - **Speed** is unverified.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
@@ -109,14 +122,14 @@ back afterwards, so what you see is what the ECU still holds.
 
 ### BMW test mode
 
-Finds out what the engine ECU answers over BMW's own diagnostic protocol, and looks for faster ways
-to read it. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
+Finds out what the engine ECU answers over BMW's own diagnostic protocol, and tests the value list
+that BMW logging uses. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
 itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
 identification and reads each known data block. What comes next depends on the engine:
 
-- **Engine off:** tries temporary communication settings: a diagnostic session, a shorter wait before
-  each reply, and a list of values to send together. It puts the defaults back at the end, and
-  turning the ignition off clears them too. This takes about 25 seconds.
+- **Engine off:** sets up a temporary list with every value it can hold, checks each value and
+  measures the speed. It also tries a list made from data blocks. It clears the list at the end, and
+  turning the ignition off clears it too. This takes about 15 seconds.
 - **Engine running:** the screen says **CHANGE THE REVS**. Move them slowly between idle and 3,000 rpm
   until it is done, about 40 seconds. It compares places in the ECU's memory with the known values.
 
