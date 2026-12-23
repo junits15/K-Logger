@@ -40,6 +40,13 @@ pio run -t upload
 pio device monitor
 ```
 
+The version shown on the logger is the git commit it was built from, with `-dirty` added if there were
+uncommitted changes. After the first USB flash, updates can also
+[come from a phone](#updating-the-firmware-from-a-phone).
+
+To flash ready-made files with esptool, write `bootloader.bin` at `0x1000`, `partitions.bin` at
+`0x8000`, `boot_app0.bin` at `0xe000` and `firmware.bin` at `0x10000`. Always write all four.
+
 The serial monitor runs at 115200 baud and reports the SD card state, the config,
 K-line init and link status, and passes per second.
 
@@ -134,9 +141,30 @@ does not need the car either, only power for the board.
 The phone may say that this network has no internet. Stay connected until the files are saved.
 "NOT SENT" on the logger means that a download was cut short: delete that file and download it again.
 
-The page lists the `.CSV` and `.TXT` files in the top folder of the card. It can only read them.
+The page lists the `.CSV` and `.TXT` files in the top folder of the card. It cannot change or delete
+them.
 Each unit makes up its own password once and keeps it, so a phone only has to join the first time.
 The K-line is paused in this mode, and Wi-Fi is off in all others.
+
+### Updating the firmware from a phone
+
+Needs only a `firmware.bin` built from this version or later. No card or car is needed.
+
+1. Save the file on the phone. On an iPhone, put it in Files.
+2. Open the page as for sending logs, up to step 3. Use the phone's normal browser.
+3. Tap **Update firmware** and pick the file. The logger shows the progress.
+4. The logger then shows the new and the current version. Tap **INSTALL**. It restarts.
+5. Keep the power on for the 10 seconds that it says "CHECKING UPDATE". "UPDATED" means it is done.
+
+Settings, the Wi-Fi password and the files on the card are kept.
+
+The flash has two firmware slots, and an update goes into the one not in use. If the upload is cut
+short or the file is wrong or damaged, the logger says "NOT UPDATED" and keeps what it has. If the
+new version crashes, loses power or cannot start Wi-Fi during the check, the next restart goes back
+to the old version and says "UPDATE FAILED".
+
+A USB flash is still needed to change the partition table, to go back to a version from before this
+feature, or if a new version passes the check but its update page does not work.
 
 ### Status LED
 

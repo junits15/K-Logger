@@ -6,10 +6,12 @@
 #include <esp_http_server.h>
 #include <memory>
 
+#include "firmware_update.h"
 #include "zip_format.h"
 
 // Web page that lists the files in the root of the SD card and sends the one that is tapped, or all
 // of them in one ZIP file.
+// The same page uploads new firmware, see firmware_update.h.
 // It only reads the card. Every card access holds the card mutex, for one block at a time.
 
 enum class SendState : uint8_t { None, Sending, Sent, Failed };
@@ -49,20 +51,56 @@ border-radius:10px;background:#8882;color:inherit;text-decoration:none;font-weig
 a:active{background:#8885}
 .all{justify-content:center;background:#0a6b2d;color:#fff;margin-bottom:20px}
 .all:active{background:#084f22}
+h2{font-size:20px;margin:32px 0 4px}
+label{display:block;padding:16px;border-radius:10px;background:#8882;text-align:center;font-weight:600}
+label:active{background:#8885}
+label.busy{opacity:.5;pointer-events:none}
+input{position:absolute;opacity:0;width:1px;height:1px}
+progress{width:100%;margin-top:12px}
+#msg{margin-top:12px;opacity:1}
 span{font-weight:400;opacity:.7;white-space:nowrap}
 </style></head><body><h1>K-Logger files</h1>
 )";
 
 // Newest first: the files have no dates, but their numbers only go up. CSV logs before the rest.
-constexpr const char *LOG_PAGE_END = R"(</ul>
+constexpr const char *LOG_PAGE_LIST_END = R"(</ul>
 <script>
 const list=document.querySelector('ul'),csv=e=>/\.csv$/i.test(e.dataset.n);
 [...list.children].sort((a,b)=>csv(b)-csv(a)||
 b.dataset.n.localeCompare(a.dataset.n,'en',{numeric:true})).forEach(e=>list.append(e));
 if(!list.children.length){document.querySelector('.all').remove();
 document.querySelector('p').textContent='There are no files on the card yet.'}
+</script>
+)";
+
+// Follows the version that is running. The file is sent as it is, not as a form.
+constexpr const char *LOG_PAGE_UPDATE = R"(</p>
+<label>Update firmware<input type="file" id="fw"></label>
+<progress id="bar" max="100" value="0" hidden></progress><p id="msg" role="status"></p>
+<script>
+const fw=document.querySelector('#fw'),bar=document.querySelector('#bar'),
+msg=document.querySelector('#msg'),busy=on=>{fw.disabled=on;fw.parentNode.classList.toggle('busy',on);bar.hidden=!on};
+fw.onchange=()=>{const f=fw.files[0];if(!f)return;
+if(f.size>MAX_SIZE){msg.textContent='Not updated: this file is too big to be K-Logger firmware.';fw.value='';return}
+const x=new XMLHttpRequest();busy(true);bar.value=0;msg.textContent='Sending '+f.name+'. Keep this page open.';
+x.upload.onprogress=e=>{bar.value=100*e.loaded/e.total};
+x.onload=()=>{busy(false);fw.value='';msg.textContent=x.status===200
+?'Version '+x.responseText+' is on the logger. Tap INSTALL on its screen to start using it.'
+:'Not updated: '+(x.responseText||'the logger gave no reason')+'.'};
+x.onerror=()=>{busy(false);fw.value='';
+msg.textContent='Not updated: the connection was lost. Check the logger, then try again.'};
+x.open('POST','/update');x.send(f)};
 </script></body></html>
 )";
+
+// The end of the page, with or without a list of files.
+inline String logPageUpdate() {
+  String html = "<h2>Firmware</h2><p>Installed version: ";
+  html += runningFirmwareVersion();
+  html += LOG_PAGE_UPDATE;
+  html.replace("MAX_SIZE", String(esp_ota_get_running_partition()->size));
+  return html;
+}
 
 // Files that are listed and sent: .CSV and .TXT in the root, with a name that is safe to use as is
 // in HTML, a URL and a header. This always holds for the logger's own files.
@@ -118,8 +156,8 @@ inline esp_err_t handleLogList(httpd_req_t *req) {
   String html = LOG_PAGE_START;
   File root = openServed("/");
   if (!root) {
-    html += "<p>No SD card, or it cannot be read. Check the card, then reload this page.</p>"
-            "</body></html>";
+    html += "<p>No SD card, or it cannot be read. Check the card, then reload this page.</p>";
+    html += logPageUpdate();
     return httpd_resp_send(req, html.c_str(), html.length());
   }
 
@@ -151,7 +189,8 @@ inline esp_err_t handleLogList(httpd_req_t *req) {
   if (err != ESP_OK) {
     return err;
   }
-  html += LOG_PAGE_END;
+  html += LOG_PAGE_LIST_END;
+  html += logPageUpdate();
   err = httpd_resp_send_chunk(req, html.c_str(), html.length());
   return err == ESP_OK ? httpd_resp_send_chunk(req, nullptr, 0) : err;
 }
@@ -346,7 +385,7 @@ inline esp_err_t handleLogZip(httpd_req_t *req) {
   return ok ? ESP_OK : ESP_FAIL;
 }
 
-inline bool startLogServer(const LogServerHooks &hooks) {
+inline bool startLogServer(const LogServerHooks &hooks, const FirmwareUpdateHooks &updateHooks) {
   logServerHooks = hooks;
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.stack_size = 8192;
@@ -368,12 +407,13 @@ inline bool startLogServer(const LogServerHooks &hooks) {
   zip.uri = LOG_SERVER_ZIP_PATH;
   zip.method = HTTP_GET;
   zip.handler = handleLogZip;
-  return httpd_register_uri_handler(logServer, &list) == ESP_OK &&
+  return registerFirmwareUpdate(logServer, updateHooks) == ESP_OK &&
+         httpd_register_uri_handler(logServer, &list) == ESP_OK &&
          httpd_register_uri_handler(logServer, &zip) == ESP_OK &&
          httpd_register_uri_handler(logServer, &file) == ESP_OK;
 }
 
-// Waits for a running download to notice that cardReady() is false.
+// Waits for a running download or upload to notice that cardReady() or allowed() is false.
 inline void stopLogServer() {
   if (logServer) {
     httpd_stop(logServer);

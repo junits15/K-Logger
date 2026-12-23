@@ -268,6 +268,15 @@ enum class WifiState : uint8_t { Off, Starting, Ready, Failed };
 
 constexpr uint8_t WIFI_PASSWORD_LEN = 8; // the shortest WPA2 allows
 
+enum class UpdateState : uint8_t { None, Receiving, Ready, Installing, Failed };
+
+struct FirmwareUpload {
+  UpdateState state;
+  uint8_t percent; // received so far
+  char version[FIRMWARE_VERSION_MAX]; // of the uploaded file, when Ready
+  const char *error; // when Failed
+};
+
 struct TransferState {
   WifiState wifi;
   uint8_t phones; // connected to our network
@@ -275,6 +284,7 @@ struct TransferState {
   char address[16];
   SendState send; // of the last file asked for
   char fileName[LOG_SERVER_NAME_MAX];
+  FirmwareUpload update;
 };
 
 struct SharedState {
@@ -311,6 +321,12 @@ std::atomic<AppMode> appMode{AppMode::Logging};
 std::atomic<bool> scanRequested{false};
 std::atomic<bool> clearRequested{false};
 std::atomic<bool> bmwTestRequested{false};
+
+// What to tell the user about a firmware update after the restart. Checking lasts until the new
+// firmware is kept.
+enum class UpdateNotice : uint8_t { None, Checking, Updated, Reverted };
+std::atomic<UpdateNotice> updateNotice{UpdateNotice::None};
+std::atomic<uint32_t> uiPasses{0}; // shows that the screen task is running
 
 SharedState snapshot() {
   SharedState copy;
@@ -1543,6 +1559,48 @@ String wifiPassword() {
   return password;
 }
 
+// Moves the upload to a new state, if it is in one of the given states.
+bool claimUpdate(std::initializer_list<UpdateState> from, UpdateState to) {
+  bool claimed = false;
+  updateShared([&](SharedState &s) {
+    for (UpdateState state : from) {
+      claimed = claimed || s.transfer.update.state == state;
+    }
+    if (claimed) {
+      s.transfer.update.state = to;
+    }
+  });
+  return claimed;
+}
+
+FirmwareUpdateHooks firmwareHooks() {
+  FirmwareUpdateHooks hooks = {};
+  hooks.begin = [] {
+    if (!claimUpdate({UpdateState::None, UpdateState::Failed}, UpdateState::Receiving)) {
+      return false;
+    }
+    updateShared([](SharedState &s) { s.transfer.update.percent = 0; });
+    return true;
+  };
+  hooks.allowed = [] { return appMode == AppMode::SendLogs; };
+  hooks.onProgress = [](uint8_t percent) {
+    updateShared([&](SharedState &s) { s.transfer.update.percent = percent; });
+  };
+  hooks.onReady = [](const char *version) {
+    updateShared([&](SharedState &s) {
+      strlcpy(s.transfer.update.version, version, sizeof(s.transfer.update.version));
+      s.transfer.update.state = UpdateState::Ready;
+    });
+  };
+  hooks.onFailed = [](const char *reason) {
+    updateShared([&](SharedState &s) {
+      s.transfer.update.error = reason;
+      s.transfer.update.state = UpdateState::Failed;
+    });
+  };
+  return hooks;
+}
+
 bool startTransfer() {
   updateShared([](SharedState &s) {
     s.transfer = {};
@@ -1568,7 +1626,7 @@ bool startTransfer() {
     return false;
   }
   String password = wifiPassword();
-  if (!WiFi.softAP(WIFI_NAME, password) || !startLogServer(hooks)) {
+  if (!WiFi.softAP(WIFI_NAME, password) || !startLogServer(hooks, firmwareHooks())) {
     return false;
   }
   String address = WiFi.softAPIP().toString();
@@ -1587,9 +1645,78 @@ void stopTransfer() {
   Serial.println("Wi-Fi: off");
 }
 
+// The slot of the firmware being installed, kept in flash until the user has been told how it went.
+constexpr char PREF_UPDATE_SLOT[] = "updateslot";
+constexpr uint32_t TRIAL_MS = 10000; // how long new firmware has to run before it is kept
+
+// Restarts into the uploaded firmware. Only returns if that fails.
+void installUpdate() {
+  Preferences prefs;
+  prefs.begin(PREFS_NAME);
+  prefs.putUInt(PREF_UPDATE_SLOT, esp_ota_get_next_update_partition(nullptr)->address);
+  if (installFirmware()) {
+    Serial.println("Update: restarting into the new version");
+    prefs.end();
+    ESP.restart();
+  }
+  prefs.remove(PREF_UPDATE_SLOT);
+  prefs.end();
+}
+
+// Replaces a weak function of the framework, which would keep new firmware before setup() has run.
+extern "C" bool verifyRollbackLater() { return true; }
+
+// Finds out what this start means for an update. Called before the tasks start.
+UpdateNotice noticeAtStart() {
+  if (isFirmwareOnTrial()) {
+    return UpdateNotice::Checking;
+  }
+  Preferences prefs;
+  prefs.begin(PREFS_NAME);
+  const uint32_t slot = prefs.getUInt(PREF_UPDATE_SLOT, 0);
+  if (slot != 0) {
+    prefs.remove(PREF_UPDATE_SLOT);
+  }
+  prefs.end();
+  if (slot == 0) {
+    return UpdateNotice::None;
+  }
+  return slot == esp_ota_get_running_partition()->address ? UpdateNotice::Updated
+                                                          : UpdateNotice::Reverted;
+}
+
+// Keeps new firmware once it has shown that it can take the next update: Wi-Fi and the page start,
+// and the screen task runs. Goes back to the old firmware otherwise. A crash or power cut before
+// then also goes back.
+void finishTrial() {
+  Serial.printf("Update: checking version %s\n", runningFirmwareVersion());
+  const bool wifiWorks = startTransfer();
+  stopTransfer();
+  updateShared([](SharedState &s) { s.transfer = {}; });
+  const uint32_t passes = uiPasses;
+  while (millis() < TRIAL_MS) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (!wifiWorks || uiPasses == passes) {
+    Serial.println("Update: this version does not work, going back");
+    revertFirmware();
+    Serial.println("Update: there is no older version to go back to");
+  }
+  keepFirmware();
+  Preferences prefs;
+  prefs.begin(PREFS_NAME);
+  prefs.remove(PREF_UPDATE_SLOT);
+  prefs.end();
+  Serial.println("Update: the new version is kept");
+  updateNotice = UpdateNotice::Updated;
+}
+
 // Turns Wi-Fi on and off with the mode. Runs in its own task because both take a while, and the
 // logger task can be busy for seconds with K-line init.
 void transferTask(void *) {
+  if (updateNotice == UpdateNotice::Checking) {
+    finishTrial();
+  }
   bool on = false;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(50));
@@ -1673,7 +1800,7 @@ constexpr uint16_t C_BTN_DISABLED = 0x2104;
 constexpr uint16_t C_BTN_MENU = 0x2A6B;
 
 // Every screen but Mode is drawn over the current mode, which keeps running behind it.
-enum class Screen : uint8_t { Mode, Menu, ConfirmClear, Params, ParamsNotSaved };
+enum class Screen : uint8_t { Mode, Menu, ConfirmClear, Params, ParamsNotSaved, UpdateNotice };
 Screen screen = Screen::Mode;
 uint8_t codesPage = 0;
 
@@ -2162,6 +2289,53 @@ void drawTransferProgress(const TransferState &t) {
   lcd.drawString(text, SCREEN_W / 2, 251);
 }
 
+// Replaces the codes while there is an upload to show.
+void drawUpdateBody(const FirmwareUpload &u) {
+  lcd.fillRect(0, BODY_Y, SCREEN_W, BODY_H, C_BG);
+  char text[FIRMWARE_VERSION_MAX + 8];
+  if (u.state == UpdateState::Receiving) {
+    drawCodesMessage("RECEIVING UPDATE", C_WARN, "Keep the page open on the phone");
+  } else if (u.state == UpdateState::Installing) {
+    drawCodesMessage("INSTALLING...", C_WARN, "Do not switch off");
+  } else if (u.state == UpdateState::Failed) {
+    drawCodesMessage("NOT UPDATED", C_BAD, u.error);
+    lcd.drawString("Try again from the page.", SCREEN_W / 2, 200);
+  } else {
+    drawCodesMessage("INSTALL UPDATE?", C_WARN, "The logger will restart.");
+    lcd.setTextColor(C_TEXT);
+    snprintf(text, sizeof(text), "New: %s", u.version);
+    lcd.drawString(text, SCREEN_W / 2, 210);
+    snprintf(text, sizeof(text), "Now: %s", runningFirmwareVersion());
+    lcd.drawString(text, SCREEN_W / 2, 230);
+  }
+}
+
+void drawUpdateProgress(uint8_t percent) {
+  constexpr int16_t x = 20, y = 205, w = SCREEN_W - 2 * x, h = 14;
+  const int16_t filled = (w - 4) * percent / 100;
+  lcd.drawRect(x, y, w, h, C_DIM);
+  lcd.fillRect(x + 2, y + 2, filled, h - 4, C_GOOD);
+}
+
+void drawUpdateNotice(UpdateNotice notice) {
+  lcd.fillRect(0, BODY_Y, SCREEN_W, BODY_H, C_BG);
+  char text[FIRMWARE_VERSION_MAX + 16];
+  snprintf(text, sizeof(text), "Version %s", runningFirmwareVersion());
+  if (notice == UpdateNotice::Checking) {
+    drawCodesMessage("CHECKING UPDATE", C_WARN, "Do not switch off for 10 seconds");
+    drawWideButton("PLEASE WAIT", C_BTN_DISABLED, C_DIM);
+    return;
+  }
+  if (notice == UpdateNotice::Updated) {
+    drawCodesMessage("UPDATED", C_GOOD, text);
+  } else {
+    drawCodesMessage("UPDATE FAILED", C_BAD, "The new version did not work.");
+    snprintf(text, sizeof(text), "Still on %s", runningFirmwareVersion());
+    lcd.drawString(text, SCREEN_W / 2, 200);
+  }
+  drawWideButton("OK", C_BTN_MENU, C_TEXT);
+}
+
 void drawParamsNotSaved() {
   drawCodesMessage("NOT SAVED", C_WARN, "No card, or it could not be written.");
   lcd.drawString("In use until power-off.", SCREEN_W / 2, 200);
@@ -2181,6 +2355,7 @@ uint8_t lastCodesPage = 0;
 bool lastCodesEnabled = false;
 bool lastLoggingActive = false;
 uint32_t lastPickRevision = 0;
+UpdateNotice lastNotice = UpdateNotice::None;
 
 void renderLogging(const SharedState &s);
 void renderCodes(const SharedState &s);
@@ -2227,6 +2402,12 @@ void renderIfChanged() {
     if (firstDraw) {
       drawParamsNotSaved();
     }
+  } else if (screen == Screen::UpdateNotice) {
+    const UpdateNotice notice = updateNotice;
+    if (firstDraw || notice != lastNotice) {
+      drawUpdateNotice(notice);
+    }
+    lastNotice = notice;
   } else if (screen == Screen::ConfirmClear) {
     if (firstDraw) {
       drawConfirmClear();
@@ -2276,16 +2457,34 @@ void renderBmwTest(const SharedState &s) {
 void renderTransfer(const SharedState &s) {
   const TransferState &now = s.transfer;
   const TransferState &before = lastDrawn.transfer;
-  bool bodyChanged =
-      firstDraw || now.wifi != before.wifi || (now.phones > 0) != (before.phones > 0);
+  const UpdateState update = now.update.state;
+  const bool updateChanged = firstDraw || update != before.update.state;
+  if (updateChanged) {
+    if (update == UpdateState::Ready) {
+      drawButtonPair("INSTALL", C_BTN_OFF, "CANCEL", C_BTN_MENU, true);
+    } else if (update == UpdateState::Installing) {
+      drawWideButton("PLEASE WAIT", C_BTN_DISABLED, C_DIM);
+    } else {
+      drawWideButton(update == UpdateState::Receiving ? "CANCEL" : "DONE", C_BTN_MENU, C_TEXT);
+    }
+  }
+  if (update != UpdateState::None) {
+    if (updateChanged) {
+      drawUpdateBody(now.update);
+    }
+    if (update == UpdateState::Receiving &&
+        (updateChanged || now.update.percent != before.update.percent)) {
+      drawUpdateProgress(now.update.percent);
+    }
+    return;
+  }
+  bool bodyChanged = updateChanged || now.wifi != before.wifi ||
+                     (now.phones > 0) != (before.phones > 0);
   if (bodyChanged) {
     drawTransferBody(now);
   }
   if (bodyChanged || now.send != before.send || strcmp(now.fileName, before.fileName) != 0) {
     drawTransferProgress(now);
-  }
-  if (firstDraw) {
-    drawWideButton("DONE", C_BTN_MENU, C_TEXT);
   }
 }
 
@@ -2363,6 +2562,16 @@ void handleTap(int32_t x, int32_t y) {
   const SharedState &s = lastDrawn;
   const bool onButton = y >= BUTTON_Y && y < BUTTON_Y + BUTTON_H;
   const bool leftHalf = x < SCREEN_W / 2;
+
+  if (screen == Screen::UpdateNotice) {
+    if (onButton && updateNotice != UpdateNotice::Checking) {
+      screen = Screen::Mode;
+    }
+    return;
+  }
+  if (appMode == AppMode::SendLogs && s.transfer.update.state == UpdateState::Installing) {
+    return;
+  }
 
   if (y < STATUS_H) {
     if (x >= MENU_BTN_X) {
@@ -2449,7 +2658,15 @@ void handleTap(int32_t x, int32_t y) {
       bmwTestRequested = true;
     }
   } else if (appMode == AppMode::SendLogs) {
-    if (onButton) {
+    if (onButton && s.transfer.update.state == UpdateState::Ready) {
+      if (!leftHalf) {
+        claimUpdate({UpdateState::Ready}, UpdateState::None);
+      } else if (claimUpdate({UpdateState::Ready}, UpdateState::Installing)) {
+        renderIfChanged();
+        installUpdate();
+        firmwareHooks().onFailed("It could not be installed");
+      }
+    } else if (onButton) {
       selectMode(modeBeforeSending);
     }
   } else if (onButton && s.link == LinkState::Ok) {
@@ -2534,6 +2751,7 @@ void setup() {
   Serial.begin(115200);
   Serial.println();
   Serial.println("=== K-Line Logger (ESP32) boot ===");
+  Serial.printf("Version %s\n", runningFirmwareVersion());
 
   sdMutex = xSemaphoreCreateMutex();
   paramMutex = xSemaphoreCreateMutex();
@@ -2557,6 +2775,10 @@ void setup() {
 
   loadConfig();
   appMode = loadLogMode();
+  updateNotice = noticeAtStart();
+  if (updateNotice != UpdateNotice::None) {
+    screen = Screen::UpdateNotice;
+  }
 
   // Logger runs on core 0; the Arduino loop (UI) stays on core 1.
   xTaskCreatePinnedToCore(loggerTask, "logger", 8192, nullptr, 3, nullptr, 0);
@@ -2569,5 +2791,6 @@ void loop() {
   handleTouch();
   updateIndicators();
   renderIfChanged();
+  uiPasses++;
   vTaskDelay(pdMS_TO_TICKS(10));
 }
