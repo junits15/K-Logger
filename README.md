@@ -61,8 +61,8 @@ the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging, BMW logging, code scanning and the BMW
-test, to choose the logged parameters, or to open the Wi-Fi link to a phone. The unit starts in the
+Tap **MENU** at the top right to switch between logging, BMW logging and code scanning, to choose
+the logged parameters, or to open the Wi-Fi link to a phone. The unit starts in the
 logging mode used last, normal or BMW, and remembers it without power. The other modes are never
 started into. Switching to another mode stops and closes the current log.
 
@@ -142,9 +142,12 @@ back afterwards, so what you see is what the ECU still holds.
 ### BMW test mode
 
 Finds out what the engine ECU answers over BMW's own diagnostic protocol, and tests the fast way to
-read it that BMW logging uses. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
-itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
-identification and reads each known data block. What comes next depends on the engine:
+read it that BMW logging uses. It is for research and hidden from the menu: to use it, set
+`SHOW_BMW_TEST` to true in [src/main.cpp](src/main.cpp) and build the firmware.
+
+Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by itself. It
+waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's identification and reads
+each known data block. What comes next depends on the engine:
 
 - **Engine off:** saves the ECU's tables of where its values are in memory, then sets up a temporary
   list as BMW logging does, with as many values as possible, checks them and measures the speed. It
@@ -173,8 +176,14 @@ does not need the car either, only power for the board.
 The phone may say that this network has no internet. Stay connected until the files are saved.
 "NOT SENT" on the logger means that a download was cut short: delete that file and download it again.
 
-The page lists the `.CSV` and `.TXT` files in the top folder of the card. It cannot change or delete
-them.
+The page lists the `.CSV` and `.TXT` files in the top folder of the card.
+
+To delete logs, tap **Delete logs** below the list, tap the ones to delete, then **Delete** and
+**Delete** again to confirm. This cannot be undone. Only files that the logger numbered itself can be
+deleted: `KLOG_0.CSV`, `BMW_0.TXT` and so on. The logger refuses to delete `KCONFIG.TXT`, `PIDS.TXT`,
+`BMWLIST.TXT` or any other file. A new log gets the number after the highest one on the card, so
+numbers can be used again after the newest log is deleted.
+
 Each unit makes up its own password once and keeps it, so a phone only has to join the first time.
 The K-line is paused in this mode, and Wi-Fi is off in all others.
 
@@ -268,7 +277,8 @@ Everything else you are likely to change is in the **USER SETTINGS** block at th
   the logger falls back to the 5 ms the spec calls for until the next reboot.
 - **Lambda:** the divider ratio, the voltage-to-lambda calibration table for your wideband
   controller, and the stoichiometric AFR (14.70 for gasoline).
-- **Screen:** decimal places shown, backlight and LED brightness.
+- **Screen:** decimal places shown, how long the name is shown at power-on, backlight and LED
+  brightness.
 - **Wi-Fi:** the name of the logger's network.
 - **SD:** flush interval (the most data lost on a power cut), file name prefix, and SPI speed.
 

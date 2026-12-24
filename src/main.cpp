@@ -141,8 +141,10 @@ constexpr uint8_t SCREEN_DECIMALS_LAMBDA_V = 2;
 constexpr uint8_t SCREEN_DECIMALS_LAMBDA = 2;
 constexpr uint8_t SCREEN_DECIMALS_AFR = 1;
 
+constexpr uint32_t SPLASH_MS = 3000;       // how long the name is shown at power-on
+constexpr bool SHOW_BMW_TEST = false;      // true puts BMW TEST in the menu, for research
 constexpr uint8_t SCREEN_BRIGHTNESS = 255; // backlight, 0-255
-constexpr uint8_t LED_BRIGHTNESS = 128;    // onboard RGB status LED, 0-255
+constexpr uint8_t LED_BRIGHTNESS = 64;     // onboard RGB status LED, 0-255
 
 // ---- SD card ----------------------------------------------------------------
 //
@@ -690,6 +692,16 @@ uint16_t findNextFileNumber(const char *prefix, const char *suffix) {
   }
   root.close();
   return (uint16_t)(highest + 1);
+}
+
+// Whether a name is one that the logger makes with findNextFileNumber(), such as KLOG_12.CSV.
+bool isNumberedFile(const char *name, const char *prefix, const char *suffix) {
+  if (strncasecmp(name, prefix, strlen(prefix)) != 0) {
+    return false;
+  }
+  const char *number = name + strlen(prefix);
+  const size_t digits = strspn(number, "0123456789");
+  return digits > 0 && strcasecmp(number + digits, suffix) == 0;
 }
 
 bool flushSdBuffer(bool syncToCard) {
@@ -1735,6 +1747,12 @@ bool startTransfer() {
   hooks.cardReady = [] {
     return appMode == AppMode::WifiLink && !logFile && snapshot().sdMounted;
   };
+  // Only what logging and BMW TEST save. That leaves out the settings, the reports that the logger
+  // writes again by itself, and anything else on the card.
+  hooks.mayDelete = [](const char *fileName) {
+    return isNumberedFile(fileName, SD_LOG_PREFIX, SD_LOG_SUFFIX) ||
+           isNumberedFile(fileName, BMW_REPORT_PREFIX, BMW_REPORT_SUFFIX);
+  };
   hooks.onSend = [](const char *fileName, SendState state) {
     if (state != SendState::Sending) {
       Serial.printf("Wi-Fi: %s %s\n", fileName, state == SendState::Sent ? "sent" : "NOT sent");
@@ -1871,12 +1889,13 @@ LGFX_Sprite cellSpr(&lcd);
 LGFX_Sprite buttonSpr(&lcd);
 
 constexpr int16_t SCREEN_W = 240;
+constexpr int16_t SCREEN_H = 320;
 constexpr int16_t STATUS_H = 48;
 constexpr int16_t CELL_W = SCREEN_W / 2;
 constexpr int16_t CELL_H = 34;
 constexpr int16_t GRID_Y = STATUS_H + 4;
-constexpr int16_t BUTTON_Y = 264;
-constexpr int16_t BUTTON_H = 52;
+constexpr int16_t BUTTON_Y = 272;
+constexpr int16_t BUTTON_H = 44;
 constexpr size_t CELL_TEXT_MAX = 12;
 constexpr int16_t MENU_BTN_W = 62;
 constexpr int16_t MENU_BTN_X = SCREEN_W - MENU_BTN_W;
@@ -1887,8 +1906,9 @@ constexpr int16_t BODY_H = BUTTON_Y - STATUS_H;
 
 // Menu: one large button per mode, and one for the parameter picker.
 constexpr int16_t MENU_ITEM_Y = BODY_Y + 4;
-constexpr int16_t MENU_ITEM_H = 41;
-constexpr int16_t MENU_ITEM_PITCH = 44;
+constexpr uint8_t MENU_ITEMS = SHOW_BMW_TEST ? 6 : 5;
+constexpr int16_t MENU_ITEM_PITCH = (SCREEN_H - MENU_ITEM_Y) / MENU_ITEMS;
+constexpr int16_t MENU_ITEM_H = MENU_ITEM_PITCH - 4;
 
 // Parameter picker: a titled grid of catalog entries, in the pages listed with the catalog.
 constexpr uint8_t PICK_COLS = 3;
@@ -1903,7 +1923,8 @@ static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS && BMW_CATALOG_SIZE <= MAX_LOG_
 static_assert(pagesHold(PID_PAGES, PID_CATALOG_SIZE, PICK_PER_PAGE) &&
                   pagesHold(BMW_PAGES, BMW_CATALOG_SIZE, PICK_PER_PAGE),
               "the picker's pages must list every parameter once, without overfilling a page");
-static_assert(MENU_ITEM_Y + 5 * MENU_ITEM_PITCH + MENU_ITEM_H <= 320, "menu is too tall");
+static_assert(GRID_Y + (MAX_SHOWN_PARAMS + 1) / 2 * (CELL_H + 2) <= BUTTON_Y,
+              "the values overlap the logging button");
 static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlaps the buttons");
 
 // Code list: a two-column grid under two header lines.
@@ -1919,6 +1940,7 @@ constexpr uint16_t C_BG = 0x0000;
 constexpr uint16_t C_CELL = 0x10A2;
 constexpr uint16_t C_TEXT = 0xFFFF;
 constexpr uint16_t C_DIM = 0x8410;
+constexpr uint16_t C_LABEL = 0xDEFB; // names of the logged values
 constexpr uint16_t C_GOOD = 0x07E0;
 constexpr uint16_t C_WARN = 0xFFE0;
 constexpr uint16_t C_BAD = 0xF800;
@@ -1931,6 +1953,14 @@ constexpr uint16_t C_BTN_MENU = 0x2A6B;
 enum class Screen : uint8_t { Mode, Menu, ConfirmClear, Params, ParamsNotSaved, UpdateNotice };
 Screen screen = Screen::Mode;
 uint8_t codesPage = 0;
+
+void drawSplash() {
+  lcd.fillScreen(C_BG);
+  lcd.setFont(&fonts::FreeSansBold24pt7b);
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(C_TEXT);
+  lcd.drawString("K-Logger", SCREEN_W / 2, SCREEN_H / 2);
+}
 
 void drawStatus(const SharedState &s) {
   statusSpr.fillSprite(C_BG);
@@ -1986,7 +2016,7 @@ void drawStatus(const SharedState &s) {
 void drawCell(uint8_t i, const PidCatalogEntry *entry, const char *text, bool valid) {
   cellSpr.fillSprite(C_CELL);
   cellSpr.setFont(&fonts::Font2);
-  cellSpr.setTextColor(C_DIM);
+  cellSpr.setTextColor(C_LABEL);
   cellSpr.setTextDatum(lgfx::middle_left);
   cellSpr.drawString(entry->name, 6, CELL_H / 2);
 
@@ -2022,9 +2052,9 @@ void drawMenuItem(uint8_t index, const char *title, const char *detail, uint16_t
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_TEXT);
   lcd.setFont(&fonts::Font4);
-  lcd.drawString(title, SCREEN_W / 2, y + 14);
+  lcd.drawString(title, SCREEN_W / 2, y + MENU_ITEM_H / 2 - 7);
   lcd.setFont(&fonts::Font2);
-  lcd.drawString(detail, SCREEN_W / 2, y + 32);
+  lcd.drawString(detail, SCREEN_W / 2, y + MENU_ITEM_H / 2 + 12);
 }
 
 // The columns of an open log are fixed, so parameters cannot change while logging. Logs can only be
@@ -2057,7 +2087,9 @@ void drawMenu(bool logging) {
                sending   ? C_BTN_OFF
                : logging ? C_BTN_DISABLED
                          : C_BTN_MENU);
-  modeItem(5, AppMode::BmwTest, "BMW TEST", "Save raw engine data");
+  if (SHOW_BMW_TEST) {
+    modeItem(5, AppMode::BmwTest, "BMW TEST", "Save raw engine data");
+  }
 }
 
 // ------------------------------------------------------ parameter picker ----
@@ -2723,8 +2755,9 @@ void handleTap(int32_t x, int32_t y) {
 
   if (screen == Screen::Menu) {
     const int32_t offset = y - MENU_ITEM_Y;
-    if (offset < 0 || offset % MENU_ITEM_PITCH >= MENU_ITEM_H) {
-      return; // above the buttons, or in the gap between two
+    if (offset < 0 || offset >= MENU_ITEMS * MENU_ITEM_PITCH ||
+        offset % MENU_ITEM_PITCH >= MENU_ITEM_H) {
+      return; // above or below the buttons, or in the gap between two
     }
     switch (offset / MENU_ITEM_PITCH) {
     case 0:
@@ -2889,6 +2922,9 @@ void updateIndicators() {
 
 // ----------------------------------------------------------------- setup ----
 
+uint32_t splashStart = 0;
+bool splash = true;
+
 void setup() {
   Serial.begin(115200);
   Serial.println();
@@ -2901,8 +2937,9 @@ void setup() {
 
   lcd.init();
   lcd.setRotation(0);
+  drawSplash();
   lcd.setBrightness(SCREEN_BRIGHTNESS);
-  lcd.fillScreen(C_BG);
+  splashStart = millis();
 
   statusSpr.setColorDepth(16);
   statusSpr.createSprite(SCREEN_W, STATUS_H);
@@ -2929,10 +2966,17 @@ void setup() {
   Serial.println("=== Ready ===");
 }
 
+// The K-line connects and an update is checked while the name is still on the screen.
 void loop() {
-  handleTouch();
+  if (splash && millis() - splashStart >= SPLASH_MS) {
+    splash = false;
+    lcd.fillScreen(C_BG);
+  }
+  if (!splash) {
+    handleTouch();
+    renderIfChanged();
+  }
   updateIndicators();
-  renderIfChanged();
   uiPasses++;
   vTaskDelay(pdMS_TO_TICKS(10));
 }
