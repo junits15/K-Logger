@@ -56,8 +56,8 @@ K-line init and link status, and passes per second.
 2. The logger runs the 5-baud K-line init, which takes a few seconds, and retries until the ECU answers.
 3. When the link is up, tap the button at the bottom of the screen to start logging. Tap it again to stop and close the file.
 
-The screen shows the first 12 parameters, link and SD status, the current log file name, and
-the update rate in Hz.
+The screen shows the first 12 parameters in the order you chose them, link and SD status, the current
+log file name, and the update rate in Hz.
 
 ### Modes
 
@@ -119,10 +119,14 @@ have them as column names:
 
 ### Choosing parameters on the device
 
-Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on (green) or off, then **SAVE**. The
-change applies right away and is saved to `KCONFIG.TXT`. Parameters already in the list keep their
-order, and new ones go at the end. The first 12 are shown on screen. Stop logging first: the columns of
-an open log cannot change. If there is no card, the choice lasts until power-off.
+Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on or off, then **SAVE**. The change applies
+right away and is saved to `KCONFIG.TXT`. **BACK** leaves without saving. Stop logging first: the
+columns of an open log cannot change. If there is no card, the choice lasts until power-off.
+
+The order in which you tap the names is the order on the logging screen and in the log. Each selected
+name shows its number. The first 12 (green) are on the logging screen, left to right and then down: 1 is
+top left, 2 is top right, 3 is below 1. The rest (blue) are only in the log. To choose a new order, tap
+**CLEAR** and then the names. A name that is turned off and on again goes to the end.
 
 In BMW logging mode this edits the BMW list, which has three pages: engine and air, fuel and ignition,
 and knock. A third button at the bottom turns the page.

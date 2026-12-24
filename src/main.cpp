@@ -1916,7 +1916,7 @@ constexpr uint8_t PICK_ROWS = 6;
 constexpr int16_t PICK_TITLE_H = 18;
 constexpr int16_t PICK_Y = STATUS_H + 2 + PICK_TITLE_H;
 constexpr int16_t PICK_W = SCREEN_W / PICK_COLS;
-constexpr int16_t PICK_H = 32;
+constexpr int16_t PICK_H = 34;
 constexpr uint8_t PICK_PER_PAGE = PICK_COLS * PICK_ROWS;
 static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS && BMW_CATALOG_SIZE <= MAX_LOG_PARAMS,
               "every parameter must be loggable at once");
@@ -1940,7 +1940,7 @@ constexpr uint16_t C_BG = 0x0000;
 constexpr uint16_t C_CELL = 0x10A2;
 constexpr uint16_t C_TEXT = 0xFFFF;
 constexpr uint16_t C_DIM = 0x8410;
-constexpr uint16_t C_LABEL = 0xDEFB; // names of the logged values
+constexpr uint16_t C_LABEL = 0xDEFB; // names of the values
 constexpr uint16_t C_GOOD = 0x07E0;
 constexpr uint16_t C_WARN = 0xFFE0;
 constexpr uint16_t C_BAD = 0xF800;
@@ -2095,24 +2095,41 @@ void drawMenu(bool logging) {
 // ------------------------------------------------------ parameter picker ----
 
 ParamList *pickList = &obdParams; // the list being edited
-bool picked[MAX_LOG_PARAMS];      // selection being edited, by catalog index
+uint8_t picked[MAX_LOG_PARAMS];   // catalog indexes, in the order they were tapped
+uint8_t pickedCount = 0;
 uint8_t pickPage = 0;
 uint32_t pickRevision = 0;     // bumped on every change so the screen is redrawn
 
-uint8_t pickedCount() {
-  uint8_t n = 0;
-  for (bool p : picked) {
-    n += p;
+// Place of a parameter in the selection, from 1, or 0 if it is not selected.
+uint8_t pickedPlace(uint8_t index) {
+  for (uint8_t i = 0; i < pickedCount; i++) {
+    if (picked[i] == index) {
+      return i + 1;
+    }
   }
-  return n;
+  return 0;
+}
+
+// Adds a parameter at the end, or takes it out and moves those after it up.
+void togglePicked(uint8_t index) {
+  const uint8_t place = pickedPlace(index);
+  if (place) {
+    pickedCount--;
+    memmove(&picked[place - 1], &picked[place], pickedCount - (place - 1));
+  } else {
+    picked[pickedCount++] = index;
+  }
 }
 
 void openParamPicker() {
-  memset(picked, 0, sizeof(picked));
   pickList = &paramsFor(appMode);
   pickPage = 0;
+  pickedCount = 0;
   for (uint8_t i = 0; i < pickList->count; i++) {
-    picked[pickList->pids[i] - pickList->catalog] = true;
+    const uint8_t index = pickList->pids[i] - pickList->catalog;
+    if (!pickedPlace(index)) { // KCONFIG.TXT may list it twice
+      picked[pickedCount++] = index;
+    }
   }
   screen = Screen::Params;
 }
@@ -2126,13 +2143,15 @@ uint8_t pickPageStart() {
   return start;
 }
 
-// SAVE, CANCEL and, if there is more than one page, a button for the next page.
+// SAVE, CLEAR and, if there is more than one page, a button for the next page. BACK leaves without
+// saving.
 void drawPickerButtons() {
   const uint8_t pages = pickList->pageCount;
   char next[12];
   snprintf(next, sizeof(next), "%u/%u >", pickPage + 1, pages);
-  const char *const labels[] = {"SAVE", "CANCEL", next};
-  const uint16_t colors[] = {pickedCount() ? C_BTN_OFF : C_BTN_DISABLED, C_BTN_MENU, C_BTN_MENU};
+  const char *const labels[] = {"SAVE", "CLEAR", next};
+  const uint16_t edit = pickedCount ? C_BTN_OFF : C_BTN_DISABLED;
+  const uint16_t colors[] = {edit, pickedCount ? C_BTN_MENU : C_BTN_DISABLED, C_BTN_MENU};
   const uint8_t buttons = pages > 1 ? 3 : 2;
   const int16_t w = SCREEN_W / buttons;
   buttonSpr.fillSprite(C_BG);
@@ -2146,14 +2165,21 @@ void drawPickerButtons() {
   buttonSpr.pushSprite(0, BUTTON_Y);
 }
 
+// The number on a selected parameter is its place on the logging screen and in the log. Those that do
+// not fit on the screen have another color.
 void drawParamPicker() {
   const PickPage &page = pickList->pages[pickPage];
   const uint8_t start = pickPageStart();
+  char text[20];
   lcd.setFont(&fonts::Font2);
-  lcd.setTextDatum(lgfx::middle_center);
   lcd.fillRect(0, PICK_Y - PICK_TITLE_H, SCREEN_W, PICK_TITLE_H, C_BG);
   lcd.setTextColor(C_TEXT);
-  lcd.drawString(page.title, SCREEN_W / 2, PICK_Y - PICK_TITLE_H / 2);
+  lcd.setTextDatum(lgfx::middle_left);
+  lcd.drawString(page.title, 4, PICK_Y - PICK_TITLE_H / 2);
+  snprintf(text, sizeof(text), "1-%u on screen", MAX_SHOWN_PARAMS);
+  lcd.setTextColor(C_LABEL);
+  lcd.setTextDatum(lgfx::middle_right);
+  lcd.drawString(text, SCREEN_W - 4, PICK_Y - PICK_TITLE_H / 2);
   for (uint8_t cell = 0; cell < PICK_PER_PAGE; cell++) {
     const uint8_t i = start + cell;
     int16_t x = (cell % PICK_COLS) * PICK_W;
@@ -2162,35 +2188,33 @@ void drawParamPicker() {
       lcd.fillRect(x, y, PICK_W, PICK_H, C_BG); // left over from a fuller page
       continue;
     }
-    lcd.fillRoundRect(x + 2, y + 1, PICK_W - 4, PICK_H - 3, 5, picked[i] ? C_BTN_OFF : C_CELL);
-    lcd.setTextColor(picked[i] ? C_TEXT : C_DIM);
-    lcd.drawString(pickList->catalog[i].name, x + PICK_W / 2, y + PICK_H / 2);
+    const uint8_t place = pickedPlace(i);
+    lcd.fillRoundRect(x + 2, y + 1, PICK_W - 4, PICK_H - 3, 5,
+                      !place                      ? C_CELL
+                      : place <= MAX_SHOWN_PARAMS ? C_BTN_OFF
+                                                  : C_BTN_MENU);
+    lcd.setTextColor(place ? C_TEXT : C_LABEL);
+    lcd.setFont(&fonts::Font2);
+    lcd.setTextDatum(lgfx::middle_center);
+    lcd.drawString(pickList->catalog[i].name, x + PICK_W / 2, y + PICK_H / 2 + (place ? 5 : 0));
+    if (place) {
+      snprintf(text, sizeof(text), "%u", place);
+      lcd.setFont(&fonts::Font8x8C64);
+      lcd.setTextDatum(lgfx::top_left);
+      lcd.drawString(text, x + 6, y + 4);
+    }
   }
   drawPickerButtons();
 }
 
-// Makes the picked parameters the log list. Those already in it keep their order (the first 12
-// are shown on screen); new ones go at the end.
+// Makes the picked parameters the log list, in the order they were tapped. The first 12 are shown on
+// screen, left to right and then down.
 void applyPickedParams() {
   ParamLock lock;
-  const PidCatalogEntry *next[MAX_LOG_PARAMS];
-  uint8_t count = 0;
-  auto take = [&](const PidCatalogEntry *entry) {
-    bool &p = picked[entry - pickList->catalog];
-    if (p) {
-      next[count++] = entry;
-      p = false; // added once, even if KCONFIG.TXT listed it twice
-    }
-  };
-  for (uint8_t i = 0; i < pickList->count; i++) {
-    take(pickList->pids[i]);
+  for (uint8_t i = 0; i < pickedCount; i++) {
+    pickList->pids[i] = &pickList->catalog[picked[i]];
   }
-  for (uint8_t i = 0; i < pickList->catalogSize; i++) {
-    take(&pickList->catalog[i]);
-  }
-
-  memcpy(pickList->pids, next, count * sizeof(next[0]));
-  pickList->count = count;
+  pickList->count = pickedCount;
   buildPollSchedule(*pickList);
   bmwGroupsStale = true;
   memset(lastValid, 0, sizeof(lastValid)); // readings belong to the old positions
@@ -2791,19 +2815,19 @@ void handleTap(int32_t x, int32_t y) {
       const uint8_t pages = pickList->pageCount;
       const uint8_t button = x / (SCREEN_W / (pages > 1 ? 3 : 2));
       if (button == 1) {
-        screen = Screen::Mode;
+        pickedCount = 0;
+        pickRevision++;
       } else if (button >= 2) {
         pickPage = (pickPage + 1) % pages;
         pickRevision++;
-      } else if (pickedCount() > 0) {
+      } else if (pickedCount > 0) {
         saveParamPicker();
       }
     } else if (y >= PICK_Y && y < PICK_Y + PICK_ROWS * PICK_H) {
       const uint8_t cell =
           (y - PICK_Y) / PICK_H * PICK_COLS + min<int32_t>(x / PICK_W, PICK_COLS - 1);
       if (cell < pickList->pages[pickPage].count) {
-        bool &p = picked[pickPageStart() + cell];
-        p = !p;
+        togglePicked(pickPageStart() + cell);
         pickRevision++;
       }
     }
