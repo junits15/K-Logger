@@ -72,19 +72,19 @@ const char *const DEFAULT_PARAM_NAMES[] = {
 // If grouping does not work with this ECU, data blocks are read as in normal logging: those with a
 // fast value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
 const char *const BMW_FAST_PARAM_NAMES[] = {"RPM",      "MAP",      "AirMass", "InjTime",
-                                            "KnockCor", "KnockLvl", "KnockV",  "Ign1"};
-const char *const BMW_TURN_PARAM_NAMES[] = {"KnockCor", "KnkCorA",  "KnkCorB", "KnkCorC", "KnkCorD",
-                                            "KnockLvl", "KnkLvl2",  "KnkLvl3", "KnkLvl4", "KnockV",
-                                            "KnockEn",  "KnkEn2",   "KnkEn3",  "KnkEn4",  "Ign",
+                                            "KnkCor1",  "KnkLvl1",  "KnockV",  "Ign1"};
+const char *const BMW_TURN_PARAM_NAMES[] = {"KnkCor1", "KnkCor2", "KnkCor3", "KnkCor4", "KnkCorAv",
+                                            "KnkLvl1", "KnkLvl2", "KnkLvl3", "KnkLvl4", "KnockV",
+                                            "KnkEn1",  "KnkEn2",  "KnkEn3",  "KnkEn4",  "Ign",
                                             "Ign1"};
 constexpr uint8_t BMW_SLOW_EVERY = 5;
 constexpr uint8_t BMW_MAX_RESTARTS = 5; // of grouping, then only blocks until the next connection
 
 // Used until the [BMW] section of KCONFIG.TXT lists something else.
 const char *const BMW_DEFAULT_PARAM_NAMES[] = {
-    "RPM", "MAP", "AirMass", "InjTime", "Ign", "KnockCor", // the first 12 are on the screen
-    "KnockLvl", "KnkLvl2", "KnkLvl3", "KnkLvl4", "LAMBDA", "Load",
-    "Cool", "IAT", "Pedal", "LAMBDA_V", "AFR", "Ign1", "Ign2", "Ign3", "Ign4",
+    "RPM", "MAP", "AirMass", "InjTime", "Ign", "KnkCor1", // the first 12 are on the screen
+    "KnkCor2", "KnkCor3", "KnkCor4", "LAMBDA", "Load", "Cool",
+    "KnkLvl1", "KnkLvl2", "KnkLvl3", "KnkLvl4", "IAT", "Pedal", "LAMBDA_V", "AFR", "Ign1", "Ign2", "Ign3", "Ign4",
     "Speed", "ThrDeg", "STFT1", "ClLoop", // these need slow blocks
 };
 
@@ -449,7 +449,7 @@ void parseConfigFile() {
     if (!list) {
       continue;
     }
-    const PidCatalogEntry *entry = list->find(line.c_str());
+    const PidCatalogEntry *entry = list->find(bmwCurrentName(line.c_str()));
     if (!entry) {
       Serial.printf("Config: unknown parameter '%s', skipping\n", line.c_str());
       continue;
@@ -1325,7 +1325,7 @@ void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish pub
       bmwMemoryRead(file, x, r);
       int32_t correction = 0;
       if (r.block == 0x14 && x.result == BmwResult::Ok &&
-          bmwDecode(findInCatalog(BMW_CATALOG, BMW_CATALOG_SIZE, "KnockCor"), x.rx + 6, x.rxLen - 7,
+          bmwDecode(findInCatalog(BMW_CATALOG, BMW_CATALOG_SIZE, "KnkCor1"), x.rx + 6, x.rxLen - 7,
                     correction) &&
           correction != 0) {
         for (const BmwMemoryRead &k : BMW_KNOCK_MEMORY) {

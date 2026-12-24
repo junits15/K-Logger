@@ -76,33 +76,46 @@ The ECU waits about 36 ms before every reply, so the rate depends on the number 
 number of values. The logger uses the fastest way that works when it connects:
 
 1. **A list:** the ECU sends all values together, so every value is new in every row. This gives 11 rows
-   a second with 19 values from the ECU, measured on a 2006 R53. The ECU forgets the list when you
-   leave the mode or turn the ignition off. If it does not take all values, the logger tries shorter
-   lists.
+   a second with 19 values from the ECU and 8.6 with 26, measured on a 2006 R53. The ECU forgets the list
+   when you leave the mode or turn the ignition off. If it does not take all values, the logger tries
+   shorter lists.
 2. **Memory:** values that are close together in the ECU's memory are read together, at about 4 rows a
    second. **RPM**, **MAP**, **AirMass** and **InjTime** are new in every row. Knock and ignition values
    take turns, so each is new in about every fourth row. All others take a few seconds.
 3. **Data blocks:** the ECU's normal way, at about 2.75 rows a second. The knock values of cylinders 2
-   to 4, **KnkCorA** to **KnkCorD** and **Ign** are empty then.
+   to 4, **KnkCorAv** and **Ign** are empty then.
 
 The memory addresses fit one ECU software version, and some are looked up in the ECU itself. Before using
 a value, the logger compares it with the same value in the ECU's data blocks, and reads the block instead
-if they differ. **KnockLvl**, **KnockEn**, the knock values of cylinders 2 to 4, **KnkCorA** to
-**KnkCorD** and **Ign** can't be checked this way. `BMWLIST.TXT` on the card shows how each value was last read.
+if they differ. **KnkLvl1**, **KnkEn1**, the knock values of cylinders 2 to 4, **KnkCorAv** and
+**Ign** can't be checked this way. `BMWLIST.TXT` on the card shows how each value was last read.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
-- **KnockCor** is the ignition correction for knock. Negative means timing was pulled. That is not
-  proof of knock: the ECU also pulls 6 to 9 degrees when the throttle is opened fast (tip-in).
-- **KnkCorA** to **KnkCorD** are unproven. They may be the correction of each cylinder. To find out, log
-  them with a few fast throttle openings.
-- **KnockLvl** is the background noise level of cylinder 1, not a count of knocks. **KnkLvl2** to
-  **KnkLvl4** are the other cylinders. Which of them is which follows the firing order, and is assumed.
-- **KnockEn** and **KnkEn2** to **KnkEn4** are the knock energy, in the same cylinder order.
-- **Ign** is the ignition angle common to all cylinders. **Ign1** to **Ign4** are the angle of each.
-  It is not known whether they include the knock correction.
-- **ClLoop** is 1 when the ECU corrects the fuelling from its O2 sensor (closed loop).
-- **Speed** is unverified.
+- **KnkCor1** to **KnkCor4** are the ignition correction for knock of each cylinder. Negative means timing
+  was pulled. That is not proof of knock: the ECU also pulls timing when the throttle is opened fast
+  (tip-in), about equally on all cylinders. **KnkCorAv** is the average of the four.
+- **KnkLvl1** to **KnkLvl4** are the background noise level of each cylinder, not a count of knocks.
+  **KnkEn1** to **KnkEn4** are the knock energy.
+- The cylinder numbers assume that the ECU lists them in firing order: 1, 3, 4, 2.
+- **Ign** is one ignition angle for all cylinders. It includes the average knock correction, so the angle
+  without it is **Ign** minus **KnkCorAv**. **Ign1** to **Ign4** are the angle of each cylinder.
+- **ClLoop** is 1 when the ECU can correct the fuelling from its O2 sensor (closed loop). It stays 1 at full
+  throttle, where **STFT1** is 0.
+- **Speed** is in km/h. It fits the engine speed in gears 1 to 4 to within about 3%.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
+
+Some knock values had other names before. A saved list with the old names still works, and logs made then
+have them as column names:
+
+| Old name | New name |
+| --- | --- |
+| KnockCor | KnkCor1 |
+| KnkCorC | KnkCor2 |
+| KnkCorA | KnkCor3 |
+| KnkCorB | KnkCor4 |
+| KnkCorD | KnkCorAv |
+| KnockLvl | KnkLvl1 |
+| KnockEn | KnkEn1 |
 
 ### Choosing parameters on the device
 
