@@ -11,8 +11,8 @@
 
 // Web page that lists the files in the root of the SD card and sends the one that is tapped, or all
 // of them in one ZIP file.
-// The same page uploads new firmware, see firmware_update.h.
-// It only reads the card. Every card access holds the card mutex, for one block at a time.
+// The same page deletes logs, one request for each, and uploads new firmware, see firmware_update.h.
+// Every card access holds the card mutex, for one block at a time.
 
 enum class SendState : uint8_t { None, Sending, Sent, Failed };
 
@@ -20,6 +20,7 @@ struct LogServerHooks {
   SemaphoreHandle_t cardMutex;
   // Whether the card can be read now. Called with cardMutex held; false also stops a download.
   bool (*cardReady)();
+  bool (*mayDelete)(const char *fileName);
   void (*onSend)(const char *fileName, SendState state);
 };
 
@@ -49,6 +50,22 @@ ul{list-style:none;margin:0;padding:0}
 a{display:flex;justify-content:space-between;gap:16px;padding:16px;margin-bottom:8px;
 border-radius:10px;background:#8882;color:inherit;text-decoration:none;font-weight:600}
 a:active{background:#8885}
+button{display:block;width:100%;padding:16px;border:0;border-radius:10px;background:#8882;color:inherit;
+font:inherit;font-weight:600}
+button:active{background:#8885}
+[hidden]{display:none!important}
+button:disabled{opacity:.4}
+.red{background:#b3261e;color:#fff}
+.red:active{background:#8c1d18}
+.picking .all,.picking #pick,.picking li:not([data-d]),#bar2{display:none}
+.picking li a::before{content:'\25CB'}
+.picking li a.on::before{content:'\25CF'}
+.picking li a{justify-content:flex-start}
+.picking li a span{margin-left:auto}
+.picking li a.on{background:#b3261e55}
+.picking #bar2{display:block;position:sticky;bottom:0;padding:12px 0;background:Canvas}
+#ask{margin:0 0 12px;opacity:1;text-align:center}
+.row{display:flex;gap:8px}
 .all{justify-content:center;background:#0a6b2d;color:#fff;margin-bottom:20px}
 .all:active{background:#084f22}
 h2{font-size:20px;margin:32px 0 4px}
@@ -63,13 +80,47 @@ span{font-weight:400;opacity:.7;white-space:nowrap}
 )";
 
 // Newest first: the files have no dates, but their numbers only go up. CSV logs before the rest.
+//
+// Deleting: "Delete logs" leaves only the files that may be deleted, and a tap then selects instead of
+// downloading. The files go only after a second question.
 constexpr const char *LOG_PAGE_LIST_END = R"(</ul>
+<button id="pick">Delete logs</button>
+<div id="bar2"><p id="ask" role="status"></p><div class="row"><button id="no"></button>
+<button id="every">Select all</button><button id="yes" class="red"></button></div></div>
 <script>
 const list=document.querySelector('ul'),csv=e=>/\.csv$/i.test(e.dataset.n);
 [...list.children].sort((a,b)=>csv(b)-csv(a)||
 b.dataset.n.localeCompare(a.dataset.n,'en',{numeric:true})).forEach(e=>list.append(e));
 if(!list.children.length){document.querySelector('.all').remove();
 document.querySelector('p').textContent='There are no files on the card yet.'}
+const $=id=>document.getElementById(id),page=document.body.classList,hint=document.querySelector('p'),
+hintText=hint.textContent,logs=()=>[...list.querySelectorAll('li[data-d]')],
+chosen=()=>logs().filter(e=>e.firstChild.classList.contains('on')),
+count=n=>n+(n===1?' log':' logs');
+let step='';
+const show=(next,text)=>{step=next;const n=chosen().length,sure=step==='sure',work=step==='work';
+page.toggle('picking',!!step);$('pick').hidden=!logs().length;$('every').hidden=sure||work;
+$('no').hidden=$('yes').hidden=work;$('yes').disabled=!n;
+$('every').textContent=n&&n===logs().length?'Select none':'Select all';
+$('no').textContent=sure?'Keep':'Cancel';$('yes').textContent=sure?'Delete':'Delete '+(n||'');
+$('ask').textContent=sure?'Delete '+count(n)+' from the card? This cannot be undone.':'';
+hint.textContent=text||(step?'Tap the logs to delete.':hintText)};
+const clear=()=>logs().forEach(e=>e.firstChild.classList.remove('on'));
+list.addEventListener('click',e=>{const a=e.target.closest('a');if(!step||!a)return;
+e.preventDefault();if(step==='pick'){a.classList.toggle('on');show('pick')}});
+$('pick').onclick=()=>{clear();show('pick')};
+$('every').onclick=()=>{const on=chosen().length<logs().length;
+logs().forEach(e=>e.firstChild.classList.toggle('on',on));show('pick')};
+$('no').onclick=()=>{if(step==='sure')show('pick');else{clear();show('')}};
+$('yes').onclick=async()=>{if(step!=='sure')return show('sure');
+const all=chosen();let gone=0,why='';show('work');
+for(const e of all){$('ask').textContent='Deleting '+(gone+1)+' of '+all.length+'...';
+try{const r=await fetch('/logs/'+e.dataset.n,{method:'DELETE'});
+if(!r.ok)why=e.dataset.n+' was not deleted: '+await r.text()+'.'}
+catch(x){why='The connection was lost. Reload this page to see what is left.'}
+if(why)break;e.remove();gone++}
+clear();show('',(gone?count(gone)+' deleted. ':'')+why);scrollTo(0,0)};
+show('');
 </script>
 )";
 
@@ -175,8 +226,9 @@ inline esp_err_t handleLogList(httpd_req_t *req) {
         formatFileSize(entry.size(), size, sizeof(size));
         char row[160];
         snprintf(row, sizeof(row),
-                 "<li data-n=\"%s\"><a href=\"%s%s\" download>%s<span>%s</span></a></li>\n",
-                 entry.name(), LOG_SERVER_FILE_PATH, entry.name(), entry.name(), size);
+                 "<li data-n=\"%s\"%s><a href=\"%s%s\" download>%s<span>%s</span></a></li>\n",
+                 entry.name(), logServerHooks.mayDelete(entry.name()) ? " data-d" : "",
+                 LOG_SERVER_FILE_PATH, entry.name(), entry.name(), size);
         html += row;
       }
     }
@@ -242,22 +294,30 @@ inline std::unique_ptr<uint8_t[]> allocateBlock() {
   return std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[LOG_SERVER_BLOCK]);
 }
 
-inline esp_err_t handleLogFile(httpd_req_t *req) {
+// Takes the file name out of the address. Returns false if it is not one that is listed.
+inline bool requestedName(httpd_req_t *req, char (&name)[LOG_SERVER_NAME_MAX]) {
   const char *start = req->uri + strlen(LOG_SERVER_FILE_PATH);
-  char name[LOG_SERVER_NAME_MAX];
-  size_t len = strcspn(start, "?");
+  const size_t len = strcspn(start, "?");
   if (len >= sizeof(name)) {
-    return httpd_resp_send_404(req);
+    return false;
   }
   memcpy(name, start, len);
   name[len] = '\0';
+  return isServedName(name);
+}
+
+inline esp_err_t handleLogFile(httpd_req_t *req) {
+  char name[LOG_SERVER_NAME_MAX];
+  if (!requestedName(req, name)) {
+    return httpd_resp_send_404(req);
+  }
   auto block = allocateBlock();
   if (!block) {
     return httpd_resp_send_500(req);
   }
   char path[LOG_SERVER_NAME_MAX + 1];
   snprintf(path, sizeof(path), "/%s", name);
-  File f = isServedName(name) ? openServed(path) : File();
+  File f = openServed(path);
   if (!f || f.isDirectory()) {
     closeServed(f);
     return httpd_resp_send_404(req);
@@ -265,11 +325,41 @@ inline esp_err_t handleLogFile(httpd_req_t *req) {
 
   logServerHooks.onSend(name, SendState::Sending);
   size_t size = f.size();
-  const char *type = strcasecmp(name + len - 4, ".CSV") == 0 ? "text/csv" : "text/plain";
+  const char *type = strcasecmp(name + strlen(name) - 4, ".CSV") == 0 ? "text/csv" : "text/plain";
   bool ok = sendDownloadHeader(req, name, type, size) && sendFileContents(req, f, block.get(), size);
   closeServed(f);
   logServerHooks.onSend(name, ok ? SendState::Sent : SendState::Failed);
   return ok ? ESP_OK : ESP_FAIL; // a failure closes the connection
+}
+
+// Deletes a file from the card. Returns null, or why it was not deleted.
+inline const char *deleteServed(const char *name) {
+  char path[LOG_SERVER_NAME_MAX + 1];
+  snprintf(path, sizeof(path), "/%s", name);
+  CardMutexLock lock;
+  if (!logServerHooks.cardReady()) {
+    return "the card cannot be used now";
+  }
+  if (!SD.exists(path)) {
+    return "it is not on the card";
+  }
+  return SD.remove(path) ? nullptr : "the card did not allow it";
+}
+
+inline esp_err_t handleLogDelete(httpd_req_t *req) {
+  char name[LOG_SERVER_NAME_MAX];
+  const char *error = "only logs can be deleted";
+  if (!requestedName(req, name) || !logServerHooks.mayDelete(name)) {
+    httpd_resp_set_status(req, "403 Forbidden");
+  } else {
+    error = deleteServed(name);
+    Serial.printf("Wi-Fi: %s %s\n", name, error ? "NOT deleted" : "deleted");
+    if (error) {
+      httpd_resp_set_status(req, "409 Conflict");
+    }
+  }
+  httpd_resp_set_type(req, "text/plain");
+  return httpd_resp_sendstr(req, error ? error : "deleted");
 }
 
 struct ZipEntry {
@@ -403,6 +493,10 @@ inline bool startLogServer(const LogServerHooks &hooks, const FirmwareUpdateHook
   file.uri = "/logs/*";
   file.method = HTTP_GET;
   file.handler = handleLogFile;
+  httpd_uri_t remove = {};
+  remove.uri = "/logs/*";
+  remove.method = HTTP_DELETE;
+  remove.handler = handleLogDelete;
   httpd_uri_t zip = {};
   zip.uri = LOG_SERVER_ZIP_PATH;
   zip.method = HTTP_GET;
@@ -410,7 +504,8 @@ inline bool startLogServer(const LogServerHooks &hooks, const FirmwareUpdateHook
   return registerFirmwareUpdate(logServer, updateHooks) == ESP_OK &&
          httpd_register_uri_handler(logServer, &list) == ESP_OK &&
          httpd_register_uri_handler(logServer, &zip) == ESP_OK &&
-         httpd_register_uri_handler(logServer, &file) == ESP_OK;
+         httpd_register_uri_handler(logServer, &file) == ESP_OK &&
+         httpd_register_uri_handler(logServer, &remove) == ESP_OK;
 }
 
 // Waits for a running download or upload to notice that cardReady() or allowed() is false.

@@ -6,8 +6,10 @@
 //
 // The ECU waits about 36 ms before every reply, so what costs time is the number of requests.
 // Values are therefore read in groups, one request each. There are two kinds of group:
-// - A list that the ECU sends as a data block of our own. The ECU is told where each value is in its
-//   memory, and forgets it when the session ends. Fastest, because the values can be anywhere.
+// - A list that the ECU sends as a data block of our own. The ECU is told where each value is, and
+//   forgets it when the session ends. Fastest, because the values can be anywhere. It takes places in
+//   its memory or bytes of its data blocks, but not both in one list. Memory is tried first. If a value
+//   is left over, because its place was not found, a list of data block bytes is tried.
 // - A stretch of the ECU's memory with several values in it. Used if the ECU refuses the list.
 //   There is never both, because the ECU refuses to read stretches during a session.
 // Nothing is written to the places the values are read from.
@@ -17,7 +19,10 @@
 
 constexpr uint8_t BMW_VALUES_MAX = 50;
 constexpr uint8_t BMW_GROUPS_MAX = 14;
-constexpr uint8_t BMW_LIST_MAX = 42;         // values; more do not fit in one request
+constexpr uint8_t BMW_LIST_MAX = 42;         // memory places; more do not fit in one request
+constexpr uint8_t BMW_SPANS_MAX = 50;        // the same for data block bytes
+constexpr uint8_t BMW_SPAN_BYTES_MAX = 40;   // in one entry of a list; the longest tried on the car
+constexpr uint8_t BMW_LIST_BYTES_MAX = 250;  // in the reply
 constexpr uint8_t BMW_LIST_MIN = 4;          // with fewer, stretches are as fast
 constexpr uint8_t BMW_STRETCH_MAX = 128;     // bytes; the longest read tried on the car
 constexpr uint8_t BMW_GROUP_FAILURES = 3;    // reads in a row
@@ -70,14 +75,15 @@ public:
       return false;
     }
     findAddresses(port, x);
-    if (makeList(port, x)) {
-      check(port, x);
-      if (active_) {
+    if (startList(port, x, false)) {
+      const uint8_t left = leftOver();
+      if (!left || (startList(port, x, true) && leftOver() < left) || startList(port, x, false)) {
         return true;
       }
     }
     stop(port, x);
     clearGroups();
+    byBlock_ = false;
     makeStretches();
     check(port, x);
     return active_;
@@ -108,7 +114,7 @@ public:
     }
     for (uint8_t i = 0; i < valueCount_; i++) {
       Value &v = values_[i];
-      v.trusted = canCheck(v) ? matched[i] && (v.entry->ram || tableProven(v, matched))
+      v.trusted = canCheck(v) ? matched[i] && (v.entry->ram || byBlock_ || tableProven(v, matched))
                               : v.group != NONE && groups_[v.group].fresh;
     }
     for (uint8_t i = 0; i < valueCount_; i++) {
@@ -183,12 +189,17 @@ public:
   void describe(Print &out) const {
     out.printf("Groups %s\n", active_ ? "in use" : "not in use");
     if (refusedSize_) {
-      out.printf("A list of %u values did not work (code %02X, FF = no answer or wrong length)\n",
-                 refusedSize_, refusal_);
+      out.printf("A list of %u %s did not work (code %02X, FF = no answer or wrong length)\n",
+                 refusedSize_, refusedByBlock_ ? "data block bytes" : "memory places", refusal_);
+    }
+    for (uint8_t i = 0; i < tableCount_; i++) {
+      const Table &t = tables_[i];
+      out.printf("Address table of block %02X: %u bytes, code %02X%s\n", t.block, t.bytes, t.code,
+                 t.code ? "" : t.agrees ? ", as expected" : ", nothing to compare it with");
     }
     for (uint8_t g = 0; g < groupCount_; g++) {
       if (groups_[g].isList) {
-        out.print("List");
+        out.print(byBlock_ ? "List by data block" : "List");
       } else {
         out.printf("Memory %04X", groups_[g].address);
       }
@@ -206,8 +217,12 @@ public:
     }
     out.print("From data blocks:");
     for (uint8_t i = 0; i < valueCount_; i++) {
-      if (values_[i].group == NONE) {
-        out.printf(" %s", values_[i].entry->name);
+      const Value &v = values_[i];
+      if (v.group == NONE) {
+        out.printf(" %s", v.entry->name);
+        if (!v.address) {
+          out.printf(" (table: %04X)", v.tableEntry);
+        }
       }
     }
     out.println();
@@ -218,6 +233,7 @@ private:
     const PidCatalogEntry *entry;
     BmwTier tier;
     uint16_t address; // 0 if unknown
+    uint16_t tableEntry; // what the ECU's table has for it, also if that is not a usable address
     uint8_t group;
     uint8_t offset; // in the group
     bool tableAgrees; // the ECU's table that the address is from also holds one from the catalog
@@ -231,9 +247,21 @@ private:
     uint8_t tier; // of its most wanted value
     bool fresh;
   };
+  struct Table { // an address table of the ECU, for the report
+    uint8_t block;
+    uint8_t bytes;
+    uint8_t code; // 0 if it was read, otherwise as refusal_
+    bool agrees;
+  };
+  struct Span { // an entry of a list of data block bytes
+    uint8_t block;
+    uint8_t byte; // counted from 1
+    uint8_t bytes;
+    uint16_t address; // 0 if unknown
+  };
   void add(const PidCatalogEntry *entry, BmwTier tier) {
     if (entry->block && !find(entry) && valueCount_ < BMW_VALUES_MAX) {
-      values_[valueCount_++] = {entry, tier, entry->ram, NONE, 0, false, false};
+      values_[valueCount_++] = {entry, tier, entry->ram, 0, NONE, 0, false, false};
     }
   }
 
@@ -292,6 +320,7 @@ private:
   // at the place in entry n of that table. Entry 0 is just before the table, and leads to the table of
   // the next block: 4 other bytes, then one address for each byte of that block, low byte first.
   void findAddresses(Stream &port, BmwExchange &x) {
+    tableCount_ = 0;
     for (uint8_t i = 0; i < valueCount_; i++) {
       bool wanted = !values_[i].entry->ram;
       for (uint8_t j = 0; j < i && wanted; j++) { // unless this block is already done
@@ -304,42 +333,187 @@ private:
   }
 
   void findAddresses(Stream &port, BmwExchange &x, uint8_t block) {
-    uint8_t bytes = 0; // of the block that hold known values
-    for (const PidCatalogEntry &e : BMW_CATALOG) {
-      if (e.block == block) {
+    // Read as far as the last value wanted, and at least up to one with a known place to compare.
+    uint8_t bytes = 0, known = 0xFF;
+    for (uint8_t i = 0; i < valueCount_; i++) {
+      const PidCatalogEntry &e = *values_[i].entry;
+      if (e.block == block && !e.ram) {
         bytes = max<uint8_t>(bytes, e.first + e.len);
       }
     }
-    const uint8_t size = 4 + 2 * bytes;
-    ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR}); // refused if there is none
-    if (!ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, size,
-                       (uint8_t)(block - 1), 0}) ||
-        !ask(port, x, {KWP_READ_BLOCK, BMW_OWN_BLOCK}) || x.rxLen != (size_t)size + 7) {
-      return;
+    for (const PidCatalogEntry &e : BMW_CATALOG) {
+      if (e.block == block && e.ram) {
+        known = min<uint8_t>(known, e.first + e.len);
+      }
     }
-    const uint8_t *table = x.rx + 6 + 4;
-    auto entry = [&](uint8_t n) -> uint16_t { return table[2 * n] | table[2 * n + 1] << 8; };
+    if (known != 0xFF) {
+      bytes = max(bytes, known);
+    }
+    constexpr uint8_t SAFE_BYTES = (BMW_SPAN_BYTES_MAX - 4) / 2;
+    Table table = {block, bytes, 0, false};
+    if (!readTable(port, x, table) && bytes > SAFE_BYTES) {
+      table.bytes = SAFE_BYTES;
+      readTable(port, x, table);
+    }
+    if (!table.code) {
+      useTable(x.rx + 6 + 4, table);
+    }
+    if (tableCount_ < sizeof(tables_) / sizeof(tables_[0])) {
+      tables_[tableCount_++] = table;
+    }
+  }
+
+  bool readTable(Stream &port, BmwExchange &x, Table &table) {
+    const uint8_t size = 4 + 2 * table.bytes;
+    const uint8_t request[] = {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_FROM_BLOCK, 1, size,
+                               (uint8_t)(table.block - 1), 0};
+    table.code = defineList(port, x, request, sizeof(request), size);
+    return !table.code;
+  }
+
+  // Takes the addresses out of a table. One that makes no sense is only left out if another one shows
+  // that this is the right table. Otherwise the whole table is.
+  void useTable(const uint8_t *data, Table &table) {
+    auto entry = [&](uint8_t n) -> uint16_t { return data[2 * n] | data[2 * n + 1] << 8; };
     auto addressOf = [&](const PidCatalogEntry &e) -> uint16_t {
       const uint16_t address = entry(e.first + e.len - 1); // the low byte comes last in a block
       const bool valid = address >= BMW_RAM_START && (e.len == 1 || entry(e.first) == address + 1);
       return valid ? address : 0;
     };
-    bool agrees = false;
+    auto covers = [&](const PidCatalogEntry &e) {
+      return e.block == table.block && e.first + e.len <= table.bytes;
+    };
+    bool allValid = true;
     for (const PidCatalogEntry &e : BMW_CATALOG) {
-      if (e.block == block) {
-        if (!addressOf(e)) {
-          return; // not the table it should be
-        }
-        agrees |= addressOf(e) == e.ram;
+      if (covers(e)) {
+        allValid &= addressOf(e) != 0;
+        table.agrees |= e.ram && addressOf(e) == e.ram;
       }
     }
     for (uint8_t i = 0; i < valueCount_; i++) {
       Value &v = values_[i];
-      if (v.entry->block == block && !v.entry->ram) {
-        v.address = addressOf(*v.entry);
-        v.tableAgrees = agrees;
+      if (covers(*v.entry) && !v.entry->ram) {
+        v.tableEntry = entry(v.entry->first + v.entry->len - 1);
+        v.address = allValid || table.agrees ? addressOf(*v.entry) : 0;
+        v.tableAgrees = table.agrees;
       }
     }
+  }
+
+  // Describes a list in one request, because the ECU refuses to add to a list. Then reads it to see
+  // whether all its bytes come back. Returns 0, or why it did not work: the ECU's code, or FF for no
+  // answer or the wrong length.
+  uint8_t defineList(Stream &port, BmwExchange &x, const uint8_t *request, uint8_t len,
+                     uint8_t bytes) {
+    ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR}); // refused if there is none
+    bmwExchange(port, request, len, BMW_REQUEST_GAP_MS, x);
+    if (x.result == BmwResult::Ok && ask(port, x, {KWP_READ_BLOCK, BMW_OWN_BLOCK}) &&
+        x.rxLen == (size_t)bytes + 7) {
+      return 0;
+    }
+    return x.result == BmwResult::Refused ? x.rx[6] : 0xFF;
+  }
+
+  // Sets up one list and checks it. Returns whether it can be used.
+  bool startList(Stream &port, BmwExchange &x, bool byBlock) {
+    clearGroups();
+    byBlock_ = byBlock;
+    if (!(byBlock ? makeBlockList(port, x) : makeList(port, x))) {
+      return false;
+    }
+    check(port, x);
+    return active_;
+  }
+
+  // How many logged values are not in the list, or not usable from it.
+  uint8_t leftOver() const {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < valueCount_; i++) {
+      const Value &v = values_[i];
+      n += v.tier != BMW_NOT_LOGGED && (v.group == NONE || !v.trusted);
+    }
+    return n;
+  }
+
+  // Makes a list that names bytes of data blocks. The ECU looks up where they are. An entry can be
+  // longer than its value, and then goes on into the memory after it. That is how values that are in no
+  // data block are reached: from the closest one before them that is in one.
+  bool makeBlockList(Stream &port, BmwExchange &x) {
+    Span spans[BMW_SPANS_MAX];
+    uint8_t spanOf[BMW_VALUES_MAX];
+    uint8_t count = 0;
+    auto extraBytes = [](uint16_t start, uint8_t bytes, const Value &v) -> uint8_t {
+      const int end = v.address + v.entry->len - start;
+      return !start || v.address < start || end > BMW_SPAN_BYTES_MAX ? NONE : max(end - bytes, 0);
+    };
+    for (bool ramOnly : {false, true}) {
+      for (uint8_t i = 0; i < valueCount_; i++) {
+        const Value &v = values_[i];
+        const PidCatalogEntry &e = *v.entry;
+        if (e.ramOnly() != ramOnly) {
+          continue;
+        }
+        uint8_t best = NONE, extra = ramOnly ? NONE : 1; // others only join if they are in already
+        for (uint8_t s = 0; s < count && v.address; s++) {
+          const uint8_t n = extraBytes(spans[s].address, spans[s].bytes, v);
+          if (n < extra) {
+            extra = n;
+            best = s;
+          }
+        }
+        Span added = {e.block, (uint8_t)(e.first + e.len), e.len, v.address};
+        if (ramOnly) {
+          added.bytes = 0;
+          for (const PidCatalogEntry &a : BMW_CATALOG) {
+            const uint8_t n = a.ramOnly() ? NONE : extraBytes(a.ram, 0, v);
+            if (n < extra) {
+              extra = n;
+              best = NONE;
+              added = {a.block, (uint8_t)(a.first + a.len), n, a.ram};
+            }
+          }
+        }
+        if (best != NONE) {
+          spans[best].bytes += extra;
+        } else if (added.bytes && count < BMW_SPANS_MAX) {
+          best = count++;
+          spans[best] = added;
+        }
+        spanOf[i] = best;
+      }
+    }
+
+    uint8_t request[2 + 5 * BMW_SPANS_MAX] = {KWP_DEFINE_LIST, BMW_OWN_BLOCK};
+    uint8_t starts[BMW_SPANS_MAX];
+    uint8_t n = 2;
+    uint16_t bytes = 0;
+    for (uint8_t s = 0; s < count; s++) {
+      const uint8_t item[] = {LIST_FROM_BLOCK, (uint8_t)(bytes + 1), spans[s].bytes, spans[s].block,
+                              spans[s].byte};
+      memcpy(request + n, item, sizeof(item));
+      n += sizeof(item);
+      starts[s] = bytes;
+      bytes += spans[s].bytes;
+      if (bytes > BMW_LIST_BYTES_MAX) {
+        return false;
+      }
+    }
+    if (const uint8_t code = defineList(port, x, request, n, bytes)) {
+      refusedSize_ = count;
+      refusedByBlock_ = true;
+      refusal_ = code;
+      return false;
+    }
+    addList(bytes);
+    for (uint8_t i = 0; i < valueCount_; i++) {
+      Value &v = values_[i];
+      if (spanOf[i] != NONE) {
+        const Span &s = spans[spanOf[i]];
+        v.group = 0;
+        v.offset = starts[spanOf[i]] + (v.address && s.address ? v.address - s.address : 0);
+      }
+    }
+    return true;
   }
 
   // Makes the longest list that the ECU accepts, with the most wanted values first.
@@ -367,11 +541,9 @@ private:
     return false;
   }
 
-  // Describes the list in one request, because the ECU refuses to add to a list. Then reads it to
-  // see whether everything is in it.
   bool tryList(Stream &port, BmwExchange &x, const uint8_t *order, uint8_t count) {
     uint8_t request[2 + 6 * BMW_LIST_MAX] = {KWP_DEFINE_LIST, BMW_OWN_BLOCK};
-    size_t n = 2;
+    uint8_t n = 2;
     uint8_t bytes = 0;
     for (uint8_t i = 0; i < count; i++) {
       const Value &v = values_[order[i]];
@@ -381,27 +553,29 @@ private:
       n += sizeof(item);
       bytes += v.entry->len;
     }
-    ask(port, x, {KWP_DEFINE_LIST, BMW_OWN_BLOCK, LIST_CLEAR}); // refused if there is none
-    bmwExchange(port, request, n, BMW_REQUEST_GAP_MS, x);
-    if (x.result != BmwResult::Ok || !ask(port, x, {KWP_READ_BLOCK, BMW_OWN_BLOCK}) ||
-        x.rxLen != (size_t)bytes + 7) {
+    if (const uint8_t code = defineList(port, x, request, n, bytes)) {
       refusedSize_ = count;
-      refusal_ = x.result == BmwResult::Refused ? x.rx[6] : 0xFF;
+      refusedByBlock_ = false;
+      refusal_ = code;
       return false;
     }
-
-    Group &g = *newGroup(bytes); // there are no others yet, so there is room
-    g.isList = true;
-    g.bytes = bytes;
+    addList(bytes);
     for (uint8_t i = 0, offset = 0; i < count; i++) {
       Value &v = values_[order[i]];
-      v.group = groupCount_;
+      v.group = 0;
       v.offset = offset;
       offset += v.entry->len;
     }
-    dataUsed_ += bytes;
-    groupCount_++;
     return true;
+  }
+
+  // Makes the list the only group.
+  void addList(uint8_t bytes) {
+    Group &g = *newGroup(bytes); // there are no others yet, so there is room
+    g.isList = true;
+    g.bytes = bytes;
+    dataUsed_ = bytes;
+    groupCount_ = 1;
   }
 
   // ---- Stretches of memory ----
@@ -509,5 +683,9 @@ private:
   uint8_t data_[255];
   uint8_t valueCount_ = 0, groupCount_ = 0, dataUsed_ = 0, failures_ = 0;
   uint8_t refusedSize_ = 0, refusal_ = 0;
+  bool refusedByBlock_ = false;
+  bool byBlock_ = false; // the list names data block bytes
+  Table tables_[8];
+  uint8_t tableCount_ = 0;
   bool active_ = false, checkedRunning_ = false;
 };

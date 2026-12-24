@@ -72,19 +72,19 @@ const char *const DEFAULT_PARAM_NAMES[] = {
 // If grouping does not work with this ECU, data blocks are read as in normal logging: those with a
 // fast value on every pass, the others on one pass out of SLOW_POLL_DIVIDER.
 const char *const BMW_FAST_PARAM_NAMES[] = {"RPM",      "MAP",      "AirMass", "InjTime",
-                                            "KnockCor", "KnockLvl", "KnockV",  "Ign1"};
-const char *const BMW_TURN_PARAM_NAMES[] = {"KnockCor", "KnkCorA",  "KnkCorB", "KnkCorC", "KnkCorD",
-                                            "KnockLvl", "KnkLvl2",  "KnkLvl3", "KnkLvl4", "KnockV",
-                                            "KnockEn",  "KnkEn2",   "KnkEn3",  "KnkEn4",  "Ign",
+                                            "KnkCor1",  "KnkLvl1",  "KnockV",  "Ign1"};
+const char *const BMW_TURN_PARAM_NAMES[] = {"KnkCor1", "KnkCor2", "KnkCor3", "KnkCor4", "KnkCorAv",
+                                            "KnkLvl1", "KnkLvl2", "KnkLvl3", "KnkLvl4", "KnockV",
+                                            "KnkEn1",  "KnkEn2",  "KnkEn3",  "KnkEn4",  "Ign",
                                             "Ign1"};
 constexpr uint8_t BMW_SLOW_EVERY = 5;
 constexpr uint8_t BMW_MAX_RESTARTS = 5; // of grouping, then only blocks until the next connection
 
 // Used until the [BMW] section of KCONFIG.TXT lists something else.
 const char *const BMW_DEFAULT_PARAM_NAMES[] = {
-    "RPM", "MAP", "AirMass", "InjTime", "Ign", "KnockCor", // the first 12 are on the screen
-    "KnockLvl", "KnkLvl2", "KnkLvl3", "KnkLvl4", "LAMBDA", "Load",
-    "Cool", "IAT", "Pedal", "LAMBDA_V", "AFR", "Ign1", "Ign2", "Ign3", "Ign4",
+    "RPM", "MAP", "AirMass", "InjTime", "Ign", "KnkCor1", // the first 12 are on the screen
+    "KnkCor2", "KnkCor3", "KnkCor4", "LAMBDA", "Load", "Cool",
+    "KnkLvl1", "KnkLvl2", "KnkLvl3", "KnkLvl4", "IAT", "Pedal", "LAMBDA_V", "AFR", "Ign1", "Ign2", "Ign3", "Ign4",
     "Speed", "ThrDeg", "STFT1", "ClLoop", // these need slow blocks
 };
 
@@ -141,8 +141,10 @@ constexpr uint8_t SCREEN_DECIMALS_LAMBDA_V = 2;
 constexpr uint8_t SCREEN_DECIMALS_LAMBDA = 2;
 constexpr uint8_t SCREEN_DECIMALS_AFR = 1;
 
+constexpr uint32_t SPLASH_MS = 3000;       // how long the name is shown at power-on
+constexpr bool SHOW_BMW_TEST = false;      // true puts BMW TEST in the menu, for research
 constexpr uint8_t SCREEN_BRIGHTNESS = 255; // backlight, 0-255
-constexpr uint8_t LED_BRIGHTNESS = 128;    // onboard RGB status LED, 0-255
+constexpr uint8_t LED_BRIGHTNESS = 64;     // onboard RGB status LED, 0-255
 
 // ---- SD card ----------------------------------------------------------------
 //
@@ -449,7 +451,7 @@ void parseConfigFile() {
     if (!list) {
       continue;
     }
-    const PidCatalogEntry *entry = list->find(line.c_str());
+    const PidCatalogEntry *entry = list->find(bmwCurrentName(line.c_str()));
     if (!entry) {
       Serial.printf("Config: unknown parameter '%s', skipping\n", line.c_str());
       continue;
@@ -690,6 +692,16 @@ uint16_t findNextFileNumber(const char *prefix, const char *suffix) {
   }
   root.close();
   return (uint16_t)(highest + 1);
+}
+
+// Whether a name is one that the logger makes with findNextFileNumber(), such as KLOG_12.CSV.
+bool isNumberedFile(const char *name, const char *prefix, const char *suffix) {
+  if (strncasecmp(name, prefix, strlen(prefix)) != 0) {
+    return false;
+  }
+  const char *number = name + strlen(prefix);
+  const size_t digits = strspn(number, "0123456789");
+  return digits > 0 && strcasecmp(number + digits, suffix) == 0;
 }
 
 bool flushSdBuffer(bool syncToCard) {
@@ -1325,7 +1337,7 @@ void bmwMemoryTest(BmwReport &file, BmwExchange &x, BmwTestState &t, Publish pub
       bmwMemoryRead(file, x, r);
       int32_t correction = 0;
       if (r.block == 0x14 && x.result == BmwResult::Ok &&
-          bmwDecode(findInCatalog(BMW_CATALOG, BMW_CATALOG_SIZE, "KnockCor"), x.rx + 6, x.rxLen - 7,
+          bmwDecode(findInCatalog(BMW_CATALOG, BMW_CATALOG_SIZE, "KnkCor1"), x.rx + 6, x.rxLen - 7,
                     correction) &&
           correction != 0) {
         for (const BmwMemoryRead &k : BMW_KNOCK_MEMORY) {
@@ -1735,6 +1747,12 @@ bool startTransfer() {
   hooks.cardReady = [] {
     return appMode == AppMode::WifiLink && !logFile && snapshot().sdMounted;
   };
+  // Only what logging and BMW TEST save. That leaves out the settings, the reports that the logger
+  // writes again by itself, and anything else on the card.
+  hooks.mayDelete = [](const char *fileName) {
+    return isNumberedFile(fileName, SD_LOG_PREFIX, SD_LOG_SUFFIX) ||
+           isNumberedFile(fileName, BMW_REPORT_PREFIX, BMW_REPORT_SUFFIX);
+  };
   hooks.onSend = [](const char *fileName, SendState state) {
     if (state != SendState::Sending) {
       Serial.printf("Wi-Fi: %s %s\n", fileName, state == SendState::Sent ? "sent" : "NOT sent");
@@ -1871,12 +1889,13 @@ LGFX_Sprite cellSpr(&lcd);
 LGFX_Sprite buttonSpr(&lcd);
 
 constexpr int16_t SCREEN_W = 240;
+constexpr int16_t SCREEN_H = 320;
 constexpr int16_t STATUS_H = 48;
 constexpr int16_t CELL_W = SCREEN_W / 2;
 constexpr int16_t CELL_H = 34;
 constexpr int16_t GRID_Y = STATUS_H + 4;
-constexpr int16_t BUTTON_Y = 264;
-constexpr int16_t BUTTON_H = 52;
+constexpr int16_t BUTTON_Y = 272;
+constexpr int16_t BUTTON_H = 44;
 constexpr size_t CELL_TEXT_MAX = 12;
 constexpr int16_t MENU_BTN_W = 62;
 constexpr int16_t MENU_BTN_X = SCREEN_W - MENU_BTN_W;
@@ -1887,8 +1906,9 @@ constexpr int16_t BODY_H = BUTTON_Y - STATUS_H;
 
 // Menu: one large button per mode, and one for the parameter picker.
 constexpr int16_t MENU_ITEM_Y = BODY_Y + 4;
-constexpr int16_t MENU_ITEM_H = 41;
-constexpr int16_t MENU_ITEM_PITCH = 44;
+constexpr uint8_t MENU_ITEMS = SHOW_BMW_TEST ? 6 : 5;
+constexpr int16_t MENU_ITEM_PITCH = (SCREEN_H - MENU_ITEM_Y) / MENU_ITEMS;
+constexpr int16_t MENU_ITEM_H = MENU_ITEM_PITCH - 4;
 
 // Parameter picker: a titled grid of catalog entries, in the pages listed with the catalog.
 constexpr uint8_t PICK_COLS = 3;
@@ -1896,14 +1916,15 @@ constexpr uint8_t PICK_ROWS = 6;
 constexpr int16_t PICK_TITLE_H = 18;
 constexpr int16_t PICK_Y = STATUS_H + 2 + PICK_TITLE_H;
 constexpr int16_t PICK_W = SCREEN_W / PICK_COLS;
-constexpr int16_t PICK_H = 32;
+constexpr int16_t PICK_H = 34;
 constexpr uint8_t PICK_PER_PAGE = PICK_COLS * PICK_ROWS;
 static_assert(PID_CATALOG_SIZE <= MAX_LOG_PARAMS && BMW_CATALOG_SIZE <= MAX_LOG_PARAMS,
               "every parameter must be loggable at once");
 static_assert(pagesHold(PID_PAGES, PID_CATALOG_SIZE, PICK_PER_PAGE) &&
                   pagesHold(BMW_PAGES, BMW_CATALOG_SIZE, PICK_PER_PAGE),
               "the picker's pages must list every parameter once, without overfilling a page");
-static_assert(MENU_ITEM_Y + 5 * MENU_ITEM_PITCH + MENU_ITEM_H <= 320, "menu is too tall");
+static_assert(GRID_Y + (MAX_SHOWN_PARAMS + 1) / 2 * (CELL_H + 2) <= BUTTON_Y,
+              "the values overlap the logging button");
 static_assert(PICK_Y + PICK_ROWS * PICK_H <= BUTTON_Y, "parameter picker overlaps the buttons");
 
 // Code list: a two-column grid under two header lines.
@@ -1919,6 +1940,7 @@ constexpr uint16_t C_BG = 0x0000;
 constexpr uint16_t C_CELL = 0x10A2;
 constexpr uint16_t C_TEXT = 0xFFFF;
 constexpr uint16_t C_DIM = 0x8410;
+constexpr uint16_t C_LABEL = 0xDEFB; // names of the values
 constexpr uint16_t C_GOOD = 0x07E0;
 constexpr uint16_t C_WARN = 0xFFE0;
 constexpr uint16_t C_BAD = 0xF800;
@@ -1931,6 +1953,14 @@ constexpr uint16_t C_BTN_MENU = 0x2A6B;
 enum class Screen : uint8_t { Mode, Menu, ConfirmClear, Params, ParamsNotSaved, UpdateNotice };
 Screen screen = Screen::Mode;
 uint8_t codesPage = 0;
+
+void drawSplash() {
+  lcd.fillScreen(C_BG);
+  lcd.setFont(&fonts::FreeSansBold24pt7b);
+  lcd.setTextDatum(lgfx::middle_center);
+  lcd.setTextColor(C_TEXT);
+  lcd.drawString("K-Logger", SCREEN_W / 2, SCREEN_H / 2);
+}
 
 void drawStatus(const SharedState &s) {
   statusSpr.fillSprite(C_BG);
@@ -1986,7 +2016,7 @@ void drawStatus(const SharedState &s) {
 void drawCell(uint8_t i, const PidCatalogEntry *entry, const char *text, bool valid) {
   cellSpr.fillSprite(C_CELL);
   cellSpr.setFont(&fonts::Font2);
-  cellSpr.setTextColor(C_DIM);
+  cellSpr.setTextColor(C_LABEL);
   cellSpr.setTextDatum(lgfx::middle_left);
   cellSpr.drawString(entry->name, 6, CELL_H / 2);
 
@@ -2022,9 +2052,9 @@ void drawMenuItem(uint8_t index, const char *title, const char *detail, uint16_t
   lcd.setTextDatum(lgfx::middle_center);
   lcd.setTextColor(C_TEXT);
   lcd.setFont(&fonts::Font4);
-  lcd.drawString(title, SCREEN_W / 2, y + 14);
+  lcd.drawString(title, SCREEN_W / 2, y + MENU_ITEM_H / 2 - 7);
   lcd.setFont(&fonts::Font2);
-  lcd.drawString(detail, SCREEN_W / 2, y + 32);
+  lcd.drawString(detail, SCREEN_W / 2, y + MENU_ITEM_H / 2 + 12);
 }
 
 // The columns of an open log are fixed, so parameters cannot change while logging. Logs can only be
@@ -2057,30 +2087,49 @@ void drawMenu(bool logging) {
                sending   ? C_BTN_OFF
                : logging ? C_BTN_DISABLED
                          : C_BTN_MENU);
-  modeItem(5, AppMode::BmwTest, "BMW TEST", "Save raw engine data");
+  if (SHOW_BMW_TEST) {
+    modeItem(5, AppMode::BmwTest, "BMW TEST", "Save raw engine data");
+  }
 }
 
 // ------------------------------------------------------ parameter picker ----
 
 ParamList *pickList = &obdParams; // the list being edited
-bool picked[MAX_LOG_PARAMS];      // selection being edited, by catalog index
+uint8_t picked[MAX_LOG_PARAMS];   // catalog indexes, in the order they were tapped
+uint8_t pickedCount = 0;
 uint8_t pickPage = 0;
 uint32_t pickRevision = 0;     // bumped on every change so the screen is redrawn
 
-uint8_t pickedCount() {
-  uint8_t n = 0;
-  for (bool p : picked) {
-    n += p;
+// Place of a parameter in the selection, from 1, or 0 if it is not selected.
+uint8_t pickedPlace(uint8_t index) {
+  for (uint8_t i = 0; i < pickedCount; i++) {
+    if (picked[i] == index) {
+      return i + 1;
+    }
   }
-  return n;
+  return 0;
+}
+
+// Adds a parameter at the end, or takes it out and moves those after it up.
+void togglePicked(uint8_t index) {
+  const uint8_t place = pickedPlace(index);
+  if (place) {
+    pickedCount--;
+    memmove(&picked[place - 1], &picked[place], pickedCount - (place - 1));
+  } else {
+    picked[pickedCount++] = index;
+  }
 }
 
 void openParamPicker() {
-  memset(picked, 0, sizeof(picked));
   pickList = &paramsFor(appMode);
   pickPage = 0;
+  pickedCount = 0;
   for (uint8_t i = 0; i < pickList->count; i++) {
-    picked[pickList->pids[i] - pickList->catalog] = true;
+    const uint8_t index = pickList->pids[i] - pickList->catalog;
+    if (!pickedPlace(index)) { // KCONFIG.TXT may list it twice
+      picked[pickedCount++] = index;
+    }
   }
   screen = Screen::Params;
 }
@@ -2094,13 +2143,15 @@ uint8_t pickPageStart() {
   return start;
 }
 
-// SAVE, CANCEL and, if there is more than one page, a button for the next page.
+// SAVE, CLEAR and, if there is more than one page, a button for the next page. BACK leaves without
+// saving.
 void drawPickerButtons() {
   const uint8_t pages = pickList->pageCount;
   char next[12];
   snprintf(next, sizeof(next), "%u/%u >", pickPage + 1, pages);
-  const char *const labels[] = {"SAVE", "CANCEL", next};
-  const uint16_t colors[] = {pickedCount() ? C_BTN_OFF : C_BTN_DISABLED, C_BTN_MENU, C_BTN_MENU};
+  const char *const labels[] = {"SAVE", "CLEAR", next};
+  const uint16_t edit = pickedCount ? C_BTN_OFF : C_BTN_DISABLED;
+  const uint16_t colors[] = {edit, pickedCount ? C_BTN_MENU : C_BTN_DISABLED, C_BTN_MENU};
   const uint8_t buttons = pages > 1 ? 3 : 2;
   const int16_t w = SCREEN_W / buttons;
   buttonSpr.fillSprite(C_BG);
@@ -2114,14 +2165,21 @@ void drawPickerButtons() {
   buttonSpr.pushSprite(0, BUTTON_Y);
 }
 
+// The number on a selected parameter is its place on the logging screen and in the log. Those that do
+// not fit on the screen have another color.
 void drawParamPicker() {
   const PickPage &page = pickList->pages[pickPage];
   const uint8_t start = pickPageStart();
+  char text[20];
   lcd.setFont(&fonts::Font2);
-  lcd.setTextDatum(lgfx::middle_center);
   lcd.fillRect(0, PICK_Y - PICK_TITLE_H, SCREEN_W, PICK_TITLE_H, C_BG);
   lcd.setTextColor(C_TEXT);
-  lcd.drawString(page.title, SCREEN_W / 2, PICK_Y - PICK_TITLE_H / 2);
+  lcd.setTextDatum(lgfx::middle_left);
+  lcd.drawString(page.title, 4, PICK_Y - PICK_TITLE_H / 2);
+  snprintf(text, sizeof(text), "1-%u on screen", MAX_SHOWN_PARAMS);
+  lcd.setTextColor(C_LABEL);
+  lcd.setTextDatum(lgfx::middle_right);
+  lcd.drawString(text, SCREEN_W - 4, PICK_Y - PICK_TITLE_H / 2);
   for (uint8_t cell = 0; cell < PICK_PER_PAGE; cell++) {
     const uint8_t i = start + cell;
     int16_t x = (cell % PICK_COLS) * PICK_W;
@@ -2130,35 +2188,33 @@ void drawParamPicker() {
       lcd.fillRect(x, y, PICK_W, PICK_H, C_BG); // left over from a fuller page
       continue;
     }
-    lcd.fillRoundRect(x + 2, y + 1, PICK_W - 4, PICK_H - 3, 5, picked[i] ? C_BTN_OFF : C_CELL);
-    lcd.setTextColor(picked[i] ? C_TEXT : C_DIM);
-    lcd.drawString(pickList->catalog[i].name, x + PICK_W / 2, y + PICK_H / 2);
+    const uint8_t place = pickedPlace(i);
+    lcd.fillRoundRect(x + 2, y + 1, PICK_W - 4, PICK_H - 3, 5,
+                      !place                      ? C_CELL
+                      : place <= MAX_SHOWN_PARAMS ? C_BTN_OFF
+                                                  : C_BTN_MENU);
+    lcd.setTextColor(place ? C_TEXT : C_LABEL);
+    lcd.setFont(&fonts::Font2);
+    lcd.setTextDatum(lgfx::middle_center);
+    lcd.drawString(pickList->catalog[i].name, x + PICK_W / 2, y + PICK_H / 2 + (place ? 5 : 0));
+    if (place) {
+      snprintf(text, sizeof(text), "%u", place);
+      lcd.setFont(&fonts::Font8x8C64);
+      lcd.setTextDatum(lgfx::top_left);
+      lcd.drawString(text, x + 6, y + 4);
+    }
   }
   drawPickerButtons();
 }
 
-// Makes the picked parameters the log list. Those already in it keep their order (the first 12
-// are shown on screen); new ones go at the end.
+// Makes the picked parameters the log list, in the order they were tapped. The first 12 are shown on
+// screen, left to right and then down.
 void applyPickedParams() {
   ParamLock lock;
-  const PidCatalogEntry *next[MAX_LOG_PARAMS];
-  uint8_t count = 0;
-  auto take = [&](const PidCatalogEntry *entry) {
-    bool &p = picked[entry - pickList->catalog];
-    if (p) {
-      next[count++] = entry;
-      p = false; // added once, even if KCONFIG.TXT listed it twice
-    }
-  };
-  for (uint8_t i = 0; i < pickList->count; i++) {
-    take(pickList->pids[i]);
+  for (uint8_t i = 0; i < pickedCount; i++) {
+    pickList->pids[i] = &pickList->catalog[picked[i]];
   }
-  for (uint8_t i = 0; i < pickList->catalogSize; i++) {
-    take(&pickList->catalog[i]);
-  }
-
-  memcpy(pickList->pids, next, count * sizeof(next[0]));
-  pickList->count = count;
+  pickList->count = pickedCount;
   buildPollSchedule(*pickList);
   bmwGroupsStale = true;
   memset(lastValid, 0, sizeof(lastValid)); // readings belong to the old positions
@@ -2723,8 +2779,9 @@ void handleTap(int32_t x, int32_t y) {
 
   if (screen == Screen::Menu) {
     const int32_t offset = y - MENU_ITEM_Y;
-    if (offset < 0 || offset % MENU_ITEM_PITCH >= MENU_ITEM_H) {
-      return; // above the buttons, or in the gap between two
+    if (offset < 0 || offset >= MENU_ITEMS * MENU_ITEM_PITCH ||
+        offset % MENU_ITEM_PITCH >= MENU_ITEM_H) {
+      return; // above or below the buttons, or in the gap between two
     }
     switch (offset / MENU_ITEM_PITCH) {
     case 0:
@@ -2758,19 +2815,19 @@ void handleTap(int32_t x, int32_t y) {
       const uint8_t pages = pickList->pageCount;
       const uint8_t button = x / (SCREEN_W / (pages > 1 ? 3 : 2));
       if (button == 1) {
-        screen = Screen::Mode;
+        pickedCount = 0;
+        pickRevision++;
       } else if (button >= 2) {
         pickPage = (pickPage + 1) % pages;
         pickRevision++;
-      } else if (pickedCount() > 0) {
+      } else if (pickedCount > 0) {
         saveParamPicker();
       }
     } else if (y >= PICK_Y && y < PICK_Y + PICK_ROWS * PICK_H) {
       const uint8_t cell =
           (y - PICK_Y) / PICK_H * PICK_COLS + min<int32_t>(x / PICK_W, PICK_COLS - 1);
       if (cell < pickList->pages[pickPage].count) {
-        bool &p = picked[pickPageStart() + cell];
-        p = !p;
+        togglePicked(pickPageStart() + cell);
         pickRevision++;
       }
     }
@@ -2889,6 +2946,9 @@ void updateIndicators() {
 
 // ----------------------------------------------------------------- setup ----
 
+uint32_t splashStart = 0;
+bool splash = true;
+
 void setup() {
   Serial.begin(115200);
   Serial.println();
@@ -2901,8 +2961,9 @@ void setup() {
 
   lcd.init();
   lcd.setRotation(0);
+  drawSplash();
   lcd.setBrightness(SCREEN_BRIGHTNESS);
-  lcd.fillScreen(C_BG);
+  splashStart = millis();
 
   statusSpr.setColorDepth(16);
   statusSpr.createSprite(SCREEN_W, STATUS_H);
@@ -2929,10 +2990,17 @@ void setup() {
   Serial.println("=== Ready ===");
 }
 
+// The K-line connects and an update is checked while the name is still on the screen.
 void loop() {
-  handleTouch();
+  if (splash && millis() - splashStart >= SPLASH_MS) {
+    splash = false;
+    lcd.fillScreen(C_BG);
+  }
+  if (!splash) {
+    handleTouch();
+    renderIfChanged();
+  }
   updateIndicators();
-  renderIfChanged();
   uiPasses++;
   vTaskDelay(pdMS_TO_TICKS(10));
 }
