@@ -43,7 +43,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"O2post", 0, 2, 0x13, 20, false, 0.004887586f, 0.0f, 3}, // V, after the cat
     {"STFT1", 0, 2, 0x17, 0, true, 0.001525902f, 0.0f, 1},    // %
     {"STFTavg", 0, 2, 0x17, 2, true, 0.001525902f, 0.0f, 1}, // %
-    {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02},    // 1 = O2 control on
+    {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02, 0xC4B1}, // 1 = O2 control on
     {"LTFTadd", 0, 2, 0x17, 6, true, 0.004f, 0.0f, 3, 0, 0xC928}, // ms, 0 off idle
     {"LTFTmul", 0, 2, 0x17, 10, true, 0.001525902f, 0.0f, 1, 0, 0xC926}, // %, 0 at idle
     {"Purge", 0, 1, 0x18, 8, false, 0.39215686f, 0.0f, 1, 0, 0xC359},    // %, probably the tank vent valve
@@ -55,7 +55,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"IgnSet", 0, 1, 0x14, 13, false, 0.375f, -23.625f, 2, 0, 0xC418}, // reads 72 for most of off idle
     // Knock, a row for each cylinder. The ECU keeps cylinder 1 first, then the others in an order taken to
     // be the firing order: 1, 3, 4, 2. Its data blocks only have the values of cylinder 1.
-    {"KnkCor1", 0, 2, 0x14, 2, true, 0.001459144f, 0.0f, 2}, // deg; negative = timing pulled
+    {"KnkCor1", 0, 2, 0x14, 2, true, 0.001459144f, 0.0f, 2, 0, 0xC8DE}, // deg; negative = timing pulled
     {"KnkLvl1", 0, 1, 0x14, 8, false, 1.0f, 0.0f, 0, 0, 0xC460, true}, // background noise, not a count
     {"KnkEn1", 0, 2, 0x14, 6, false, 1.0f, 0.0f, 0, 0, 0xC8EA, true}, // energy of the last combustion
     {"KnkCor2", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E4},

@@ -277,6 +277,26 @@ factory, runs on 93 octane and had no knock trouble codes.
 - At full throttle lambda was 0.95 to 1.0 from 2,000 to 3,700 rpm and 0.80 to 0.88 above 4,000.
 - The closed loop flag stayed 1 at full throttle, with a short term trim of exactly 0.
 
+### The slow fifth row (2026-12-24)
+In both road logs every fifth row took 75 to 82 ms longer. That was `ThrDeg`: it only ever changed in that
+row (499 of 499 and 507 of 507 changes), so it was not in the list and came from data block 0x13. All other
+values changed in every row. Without it the rows take about 73 and 100 ms.
+
+Why its address was not found is not known, because the logger did not record it. It is in none of the
+memory that can be read (0xC000 to 0xD7FF, 0xE000 to 0xE7FF, 0xF600 to 0xFDFF), but the ECU's list also
+takes other places: ignition cylinder 1 is at 0xF482. Block 0x13 needed the longest table read, 48 bytes,
+where 40 is the longest known to work, and one odd address made the logger drop the whole table. In a
+simulated ECU both give the same slow fifth row.
+
+Changes, tested with the simulated ECU only:
+- Tables are read only as far as needed (28 bytes for `ThrDeg`), and one odd address no longer drops the rest.
+- If a value is still left over, the logger makes the list from data block bytes instead of addresses:
+  `2C F0`, then `01 <position> <length> <block> <byte>` for each. The ECU then looks up the places itself. Values
+  in no data block are read as the memory after one that is: 0xC8DE for the corrections, 0xC460 for the
+  noise levels, 0xC8EA for the energies and 0xC40F for `Ign`. It keeps this list only if fewer values are left.
+- `BMWLIST.TXT` shows which tables were read, and what they hold for a value that was left out.
+- The rate should be about 13 rows a second with the 13 values of the first log and 9.8 with the 26 of the second.
+
 ### Next steps
 1. Log a warm full-throttle pull in 3rd gear with all knock values.
 2. Compare speed with GPS.

@@ -77,8 +77,9 @@ number of values. The logger uses the fastest way that works when it connects:
 
 1. **A list:** the ECU sends all values together, so every value is new in every row. This gives 11 rows
    a second with 19 values from the ECU and 8.6 with 26, measured on a 2006 R53. The ECU forgets the list
-   when you leave the mode or turn the ignition off. If it does not take all values, the logger tries
-   shorter lists.
+   when you leave the mode or turn the ignition off. Both rates include one value, **ThrDeg**, that was
+   read on its own in every fifth row. If a value does not fit in the list, the logger tries a second kind
+   of list, which makes connecting a few seconds slower, and then shorter lists.
 2. **Memory:** values that are close together in the ECU's memory are read together, at about 4 rows a
    second. **RPM**, **MAP**, **AirMass** and **InjTime** are new in every row. Knock and ignition values
    take turns, so each is new in about every fourth row. All others take a few seconds.
