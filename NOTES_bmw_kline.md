@@ -309,16 +309,22 @@ only when block 0x11 is requested:
 - In the memory dumps, 0xC4B1 to 0xC4B4 hold bytes 2 and 3 of block 0x11 and then 4 and 5 of block 0x10, side by
   side. That looks like a place to put replies together.
 
-So the logger reads on/off flags from their data block. ISTA calls this one "closed loop enable" (LV_LSCL_1). No
-log yet has the live flag at full throttle, so whether it goes to 0 there is not known.
+So the logger reads on/off flags from their data block. ISTA calls this one "closed loop enable" (LV_LSCL_1).
+
+Confirmed on the car the same day (227aa15, 47 s warm, three full throttle blips, 11.6 rows a second): the flag was 0 in all
+rows at full throttle, and also went to 0 in fuel cut. In 523 of 549 rows it agrees with whether the short term trim
+is 0. The others are within a few rows of a change, because the flag is only read every fifth row, or are a trim passing
+through 0. A longer full throttle pull has not been logged.
 
 ### Long term trims (2026-12-28)
 Six logs from 6 to 88 deg C (KLOG_9 to KLOG_14, firmware 789687d). `LTFTadd` was -0.116 ms in all 8,978 rows below
 1,100 rpm, 0 in all 14,600 above 1,700 rpm, and stepped between the two around 1,100 to 1,700 rpm. So its place
-in memory is right and live, and it is the idle trim only. `LTFTmul` was not logged. At 2,195 rpm block 0x17 gave
--6.0% for it and 0xC926 held the same number, without block 0x17 being read in between. The additive trim did move
-during the ISTA session of 2026-12-22 (-0.156 to -0.144 ms), but has read -0.116 since 2026-12-23. That may be slow
-learning; it is not known when this ECU learns.
+in memory is right and live, and it is the idle trim only. At 2,195 rpm block 0x17 gave
+-6.0% for it and 0xC926 held the same number, without block 0x17 being read in between. In the 227aa15 log `LTFTmul`
+was -6.0% above idle and 0 at idle, the reverse of `LTFTadd`, and both stepped between in the same rows.
+
+The ECU does learn the additive trim: -0.156 to -0.144 ms during the ISTA session of 2026-12-22, -0.116 from 2026-12-23
+to KLOG_14, and -0.136 in the 227aa15 log.
 
 ### Next steps
 1. Log a warm full-throttle pull in 3rd gear with all knock values.
