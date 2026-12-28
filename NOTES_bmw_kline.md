@@ -334,6 +334,20 @@ the priming pulse of the last start. That is not confirmed. `InjPre` logs it.
 
 The engine speed reads 0 for about the first half second of cranking, judged by when MAP starts to move.
 
+Later the same day, read from 0xCBEC, all five logged starts showed the injection time while cranking. `InjPre`
+appeared in the same row as the first injection time, 0.14 to 0.35 s before the engine speed, and then stayed:
+
+| Coolant | `InjPre` | `InjTime`, first | `InjTime`, highest while cranking |
+| --- | --- | --- | --- |
+| 6.8 C | 21.5 ms | 20.1 ms | 24.1 ms |
+| 54.0 C | 12.7 ms | 11.5 ms | 15.2 ms |
+| 69.0 C | 12.4 ms | 10.9 ms | 12.6 ms |
+| 75.8 C | 12.3 ms | 10.9 ms | 11.8 ms |
+| 81.8 C | 12.3 ms | 10.9 ms | 11.0 ms |
+
+So it depends on temperature and is set when the start begins, which fits a priming pulse. The battery voltage
+was not logged, and may be part of these times.
+
 ### Next steps
 1. Log a cold start with `InjTime`, `InjPre`, `RPM`, `MAP`, `AirMass`, `Cool`, `Battery` and `LAMBDA_V`. Start
    recording before cranking.
