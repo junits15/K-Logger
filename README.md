@@ -100,8 +100,9 @@ if they differ. **KnkLvl1**, **KnkEn1**, the knock values of cylinders 2 to 4, *
 - The cylinder numbers assume that the ECU lists them in firing order: 1, 3, 4, 2.
 - **Ign** is one ignition angle for all cylinders. It includes the average knock correction, so the angle
   without it is **Ign** minus **KnkCorAv**. **Ign1** to **Ign4** are the angle of each cylinder.
-- **ClLoop** is 1 when the ECU can correct the fuelling from its O2 sensor (closed loop). It stays 1 at full
-  throttle, where **STFT1** is 0.
+- **ClLoop** is 1 when the ECU's flag "closed loop enable" is set. It is read every fifth row, about twice a
+  second, and takes one extra request (about 60 ms). In logs made with 9d534e9 up to 3fd9bae it can be stuck at 0
+  or 1, so do not use it there.
 - **Speed** is in km/h. It fits the engine speed in gears 1 to 4 to within about 3%.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
 

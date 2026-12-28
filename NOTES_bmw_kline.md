@@ -228,8 +228,7 @@ and holds a pointer to the table of the next block. So `2C F0 01 01 28 17 00` re
 - Each cylinder's knock noise follows its own knock energy (correlation of the changes 0.95 to 0.97)
   and not that of the others (0.24 at most). So 0xC460 + n goes with 0xC8EA + 2n. Which cylinder is
   which is still assumed.
-- The closed loop flag stayed 1, even at full throttle. In the log before, it went to 0 at times after
-  fuel cut.
+- The closed loop flag stayed 1 here, but it was not live: see "The closed loop flag" below.
 
 Knock correction was not 0 only after the four fast openings to full throttle. It looks like a preset
 reaction to the throttle (tip-in retard), not to knock:
@@ -275,7 +274,7 @@ factory, runs on 93 octane and had no knock trouble codes.
 - Tip-in retard is mostly 1.5 to 4.5 deg, about equal on all cylinders, on top of what stayed.
 - Injection takes the whole of the two revolutions (100%) from 6,700 rpm. Lambda was 0.75 to 0.83 there.
 - At full throttle lambda was 0.95 to 1.0 from 2,000 to 3,700 rpm and 0.80 to 0.88 above 4,000.
-- The closed loop flag stayed 1 at full throttle, with a short term trim of exactly 0.
+- The short term trim was exactly 0 at full throttle in 97 of 99 rows. The closed loop flag was not live.
 
 ### The slow fifth row (2026-12-24)
 In both road logs every fifth row took 75 to 82 ms longer. That was `ThrDeg`: it only ever changed in that
@@ -296,6 +295,22 @@ Changes, tested with the simulated ECU only:
   noise levels, 0xC8EA for the energies and 0xC40F for `Ign`. It keeps this list only if fewer values are left.
 - `BMWLIST.TXT` shows which tables were read, and what they hold for a value that was left out.
 - The rate should be about 13 rows a second with the 13 values of the first log and 9.8 with the 26 of the second.
+
+### The closed loop flag (2026-12-28)
+0xC4B1, the place that the ECU's table gives for the flags in block 0x11, is a copy. The ECU seems to fill it
+only when block 0x11 is requested:
+
+- Read from the list, it never changed in any log: always 1 in two (3,168 and 434 rows), always 0 in three
+  (5,564, 5,964 and 262 rows). Those have full throttle, fuel cut and long stretches with a moving trim. The value is
+  that of the last check against block 0x11, which is the only time the logger asked for that block.
+- Read from block 0x11, it does change. On 2026-12-23 it went to 0 after fuel cut and back to 1 three times. In the
+  first log of 2026-12-28 (6b7021b or older) it went from 0 to 1 while warming up; the length of the rows shows that
+  the logger was asking for the block there.
+- In the memory dumps, 0xC4B1 to 0xC4B4 hold bytes 2 and 3 of block 0x11 and then 4 and 5 of block 0x10, side by
+  side. That looks like a place to put replies together.
+
+So the logger reads on/off flags from their data block. ISTA calls this one "closed loop enable" (LV_LSCL_1). No
+log yet has the live flag at full throttle, so whether it goes to 0 there is not known.
 
 ### Next steps
 1. Log a warm full-throttle pull in 3rd gear with all knock values.

@@ -259,8 +259,10 @@ private:
     uint8_t bytes;
     uint16_t address; // 0 if unknown
   };
+  // On/off flags are left out, so they come from their data block. The place in memory that the ECU's
+  // table names for them is only a copy, which it fills when that block is requested.
   void add(const PidCatalogEntry *entry, BmwTier tier) {
-    if (entry->block && !find(entry) && valueCount_ < BMW_VALUES_MAX) {
+    if (entry->block && !entry->mask && !find(entry) && valueCount_ < BMW_VALUES_MAX) {
       values_[valueCount_++] = {entry, tier, entry->ram, 0, NONE, 0, false, false};
     }
   }
