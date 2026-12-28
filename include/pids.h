@@ -50,7 +50,7 @@ constexpr PidCatalogEntry PID_CATALOG[] = {
     {"AFR", PID_ANALOG_AFR, 0}, {"LAMBDA_V", PID_ANALOG_LAMBDA, 0},
 };
 constexpr uint8_t PID_CATALOG_SIZE = sizeof(PID_CATALOG) / sizeof(PID_CATALOG[0]);
-constexpr PickPage PID_PAGES[] = {{"ENGINE, AIR AND FUEL", 17}};
+constexpr PickPage PID_PAGES[] = {{"ENGINE AND FUEL", 17}};
 
 // Whether the pages cover a catalog exactly, with no more than most entries on any of them.
 template <size_t N>

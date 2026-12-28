@@ -56,13 +56,13 @@ K-line init and link status, and passes per second.
 2. The logger runs the 5-baud K-line init, which takes a few seconds, and retries until the ECU answers.
 3. When the link is up, tap the button at the bottom of the screen to start logging. Tap it again to stop and close the file.
 
-The screen shows the first 12 parameters, link and SD status, the current log file name, and
-the update rate in Hz.
+The screen shows the first 12 parameters in the order you chose them, link and SD status, the current
+log file name, and the update rate in Hz.
 
 ### Modes
 
-Tap **MENU** at the top right to switch between logging, BMW logging, code scanning and the BMW
-test, to choose the logged parameters, or to open the Wi-Fi link to a phone. The unit starts in the
+Tap **MENU** at the top right to switch between logging, BMW logging and code scanning, to choose
+the logged parameters, or to open the Wi-Fi link to a phone. The unit starts in the
 logging mode used last, normal or BMW, and remembers it without power. The other modes are never
 started into. Switching to another mode stops and closes the current log.
 
@@ -76,40 +76,58 @@ The ECU waits about 36 ms before every reply, so the rate depends on the number 
 number of values. The logger uses the fastest way that works when it connects:
 
 1. **A list:** the ECU sends all values together, so every value is new in every row. This gives 11 rows
-   a second with 19 values from the ECU, measured on a 2006 R53. The ECU forgets the list when you
-   leave the mode or turn the ignition off. If it does not take all values, the logger tries shorter
-   lists.
+   a second with 19 values from the ECU and 8.6 with 26, measured on a 2006 R53. The ECU forgets the list
+   when you leave the mode or turn the ignition off. Both rates include one value, **ThrDeg**, that was
+   read on its own in every fifth row. If a value does not fit in the list, the logger tries a second kind
+   of list, which makes connecting a few seconds slower, and then shorter lists.
 2. **Memory:** values that are close together in the ECU's memory are read together, at about 4 rows a
    second. **RPM**, **MAP**, **AirMass** and **InjTime** are new in every row. Knock and ignition values
    take turns, so each is new in about every fourth row. All others take a few seconds.
 3. **Data blocks:** the ECU's normal way, at about 2.75 rows a second. The knock values of cylinders 2
-   to 4, **KnkCorA** to **KnkCorD** and **Ign** are empty then.
+   to 4, **KnkCorAv** and **Ign** are empty then.
 
 The memory addresses fit one ECU software version, and some are looked up in the ECU itself. Before using
 a value, the logger compares it with the same value in the ECU's data blocks, and reads the block instead
-if they differ. **KnockLvl**, **KnockEn**, the knock values of cylinders 2 to 4, **KnkCorA** to
-**KnkCorD** and **Ign** can't be checked this way. `BMWLIST.TXT` on the card shows how each value was last read.
+if they differ. **KnkLvl1**, **KnkEn1**, the knock values of cylinders 2 to 4, **KnkCorAv** and
+**Ign** can't be checked this way. `BMWLIST.TXT` on the card shows how each value was last read.
 
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
-- **KnockCor** is the ignition correction for knock. Negative means timing was pulled. That is not
-  proof of knock: the ECU also pulls 6 to 9 degrees when the throttle is opened fast (tip-in).
-- **KnkCorA** to **KnkCorD** are unproven. They may be the correction of each cylinder. To find out, log
-  them with a few fast throttle openings.
-- **KnockLvl** is the background noise level of cylinder 1, not a count of knocks. **KnkLvl2** to
-  **KnkLvl4** are the other cylinders. Which of them is which follows the firing order, and is assumed.
-- **KnockEn** and **KnkEn2** to **KnkEn4** are the knock energy, in the same cylinder order.
-- **Ign** is the ignition angle common to all cylinders. **Ign1** to **Ign4** are the angle of each.
-  It is not known whether they include the knock correction.
-- **ClLoop** is 1 when the ECU corrects the fuelling from its O2 sensor (closed loop).
-- **Speed** is unverified.
+- **KnkCor1** to **KnkCor4** are the ignition correction for knock of each cylinder. Negative means timing
+  was pulled. That is not proof of knock: the ECU also pulls timing when the throttle is opened fast
+  (tip-in), about equally on all cylinders. **KnkCorAv** is the average of the four.
+- **KnkLvl1** to **KnkLvl4** are the background noise level of each cylinder, not a count of knocks.
+  **KnkEn1** to **KnkEn4** are the knock energy.
+- The cylinder numbers assume that the ECU lists them in firing order: 1, 3, 4, 2.
+- **Ign** is one ignition angle for all cylinders. It includes the average knock correction, so the angle
+  without it is **Ign** minus **KnkCorAv**. **Ign1** to **Ign4** are the angle of each cylinder.
+- **ClLoop** is 1 when the ECU can correct the fuelling from its O2 sensor (closed loop). It stays 1 at full
+  throttle, where **STFT1** is 0.
+- **Speed** is in km/h. It fits the engine speed in gears 1 to 4 to within about 3%.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
+
+Some knock values had other names before. A saved list with the old names still works, and logs made then
+have them as column names:
+
+| Old name | New name |
+| --- | --- |
+| KnockCor | KnkCor1 |
+| KnkCorC | KnkCor2 |
+| KnkCorA | KnkCor3 |
+| KnkCorB | KnkCor4 |
+| KnkCorD | KnkCorAv |
+| KnockLvl | KnkLvl1 |
+| KnockEn | KnkEn1 |
 
 ### Choosing parameters on the device
 
-Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on (green) or off, then **SAVE**. The
-change applies right away and is saved to `KCONFIG.TXT`. Parameters already in the list keep their
-order, and new ones go at the end. The first 12 are shown on screen. Stop logging first: the columns of
-an open log cannot change. If there is no card, the choice lasts until power-off.
+Tap **MENU**, then **PARAMETERS**. Tap a name to turn it on or off, then **SAVE**. The change applies
+right away and is saved to `KCONFIG.TXT`. **BACK** leaves without saving. Stop logging first: the
+columns of an open log cannot change. If there is no card, the choice lasts until power-off.
+
+The order in which you tap the names is the order on the logging screen and in the log. Each selected
+name shows its number. The first 12 (green) are on the logging screen, left to right and then down: 1 is
+top left, 2 is top right, 3 is below 1. The rest (blue) are only in the log. To choose a new order, tap
+**CLEAR** and then the names. A name that is turned off and on again goes to the end.
 
 In BMW logging mode this edits the BMW list, which has three pages: engine and air, fuel and ignition,
 and knock. A third button at the bottom turns the page.
@@ -129,9 +147,12 @@ back afterwards, so what you see is what the ECU still holds.
 ### BMW test mode
 
 Finds out what the engine ECU answers over BMW's own diagnostic protocol, and tests the fast way to
-read it that BMW logging uses. Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by
-itself. It waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's
-identification and reads each known data block. What comes next depends on the engine:
+read it that BMW logging uses. It is for research and hidden from the menu: to use it, set
+`SHOW_BMW_TEST` to true in [src/main.cpp](src/main.cpp) and build the firmware.
+
+Do it parked. Turn the ignition on, then tap **MENU** and **BMW TEST**. The test starts by itself. It
+waits about 6 seconds for the ECU to end its OBD session, asks for the ECU's identification and reads
+each known data block. What comes next depends on the engine:
 
 - **Engine off:** saves the ECU's tables of where its values are in memory, then sets up a temporary
   list as BMW logging does, with as many values as possible, checks them and measures the speed. It
@@ -160,8 +181,14 @@ does not need the car either, only power for the board.
 The phone may say that this network has no internet. Stay connected until the files are saved.
 "NOT SENT" on the logger means that a download was cut short: delete that file and download it again.
 
-The page lists the `.CSV` and `.TXT` files in the top folder of the card. It cannot change or delete
-them.
+The page lists the `.CSV` and `.TXT` files in the top folder of the card.
+
+To delete logs, tap **Delete logs** below the list, tap the ones to delete, then **Delete** and
+**Delete** again to confirm. This cannot be undone. Only files that the logger numbered itself can be
+deleted: `KLOG_0.CSV`, `BMW_0.TXT` and so on. The logger refuses to delete `KCONFIG.TXT`, `PIDS.TXT`,
+`BMWLIST.TXT` or any other file. A new log gets the number after the highest one on the card, so
+numbers can be used again after the newest log is deleted.
+
 Each unit makes up its own password once and keeps it, so a phone only has to join the first time.
 The K-line is paused in this mode, and Wi-Fi is off in all others.
 
@@ -255,7 +282,8 @@ Everything else you are likely to change is in the **USER SETTINGS** block at th
   the logger falls back to the 5 ms the spec calls for until the next reboot.
 - **Lambda:** the divider ratio, the voltage-to-lambda calibration table for your wideband
   controller, and the stoichiometric AFR (14.70 for gasoline).
-- **Screen:** decimal places shown, backlight and LED brightness.
+- **Screen:** decimal places shown, how long the name is shown at power-on, backlight and LED
+  brightness.
 - **Wi-Fi:** the name of the logger's network.
 - **SD:** flush interval (the most data lost on a power cut), file name prefix, and SPI speed.
 

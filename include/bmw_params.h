@@ -18,7 +18,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     // Engine and air
     {"RPM", 0, 2, 0x18, 2, false, 1.0f, 0.0f, 0, 0, 0xC950},
     {"Load", 0, 1, 0x18, 9, false, 0.39215686f, 0.0f, 1, 0, 0xC40F}, // %
-    {"Speed", 0, 1, 0x18, 1, false, 1.0f, 0.0f, 0, 0, 0xC5F8}, // km/h. UNVERIFIED: only seen at 0
+    {"Speed", 0, 1, 0x18, 1, false, 1.0f, 0.0f, 0, 0, 0xC5F8}, // km/h
     {"AirMass", 0, 2, 0x16, 0, false, 0.25f, 0.0f, 2, 0, 0xC9AC}, // kg/h, calculated by the ECU
     {"MAP", 0, 2, 0x13, 2, false, 0.0036621653f, 0.0f, 1, 0, 0xC9B8}, // kPa absolute, after the charger
     {"IAT", 0, 1, 0x13, 1, false, 0.75f, -48.0f, 1, 0, 0xC583}, // degC
@@ -43,7 +43,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"O2post", 0, 2, 0x13, 20, false, 0.004887586f, 0.0f, 3}, // V, after the cat
     {"STFT1", 0, 2, 0x17, 0, true, 0.001525902f, 0.0f, 1},    // %
     {"STFTavg", 0, 2, 0x17, 2, true, 0.001525902f, 0.0f, 1}, // %
-    {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02},    // 1 = O2 control on
+    {"ClLoop", 0, 1, 0x11, 2, false, 1.0f, 0.0f, 0, 0x02, 0xC4B1}, // 1 = O2 control on
     {"LTFTadd", 0, 2, 0x17, 6, true, 0.004f, 0.0f, 3, 0, 0xC928}, // ms, 0 off idle
     {"LTFTmul", 0, 2, 0x17, 10, true, 0.001525902f, 0.0f, 1, 0, 0xC926}, // %, 0 at idle
     {"Purge", 0, 1, 0x18, 8, false, 0.39215686f, 0.0f, 1, 0, 0xC359},    // %, probably the tank vent valve
@@ -53,28 +53,46 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"Ign4", 0, 1, 0x14, 12, false, -0.375f, 72.0f, 2},
     {"Ign", 0, 1, BMW_OWN_BLOCK, 0xFF, false, 0.375f, -23.625f, 2, 0, 0xC416}, // deg, all cylinders
     {"IgnSet", 0, 1, 0x14, 13, false, 0.375f, -23.625f, 2, 0, 0xC418}, // reads 72 for most of off idle
-    // Knock. Cylinder order follows the ECU's: 1, 3, 4, 2.
-    // KnkCorA to KnkCorD are UNPROVEN: the four numbers after KnockCor in the ECU's memory, only seen at
-    // 0. They may be the correction of each cylinder.
-    {"KnockCor", 0, 2, 0x14, 2, true, 0.001459144f, 0.0f, 2}, // deg; negative = timing pulled
-    {"KnockLvl", 0, 1, 0x14, 8, false, 1.0f, 0.0f, 0, 0, 0xC460, true}, // noise of cylinder 1, not a count
-    {"KnockEn", 0, 2, 0x14, 6, false, 1.0f, 0.0f, 0, 0, 0xC8EA, true},
-    {"KnkCorA", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E0},
+    // Knock, a row for each cylinder. The ECU keeps cylinder 1 first, then the others in an order taken to
+    // be the firing order: 1, 3, 4, 2. Its data blocks only have the values of cylinder 1.
+    {"KnkCor1", 0, 2, 0x14, 2, true, 0.001459144f, 0.0f, 2, 0, 0xC8DE}, // deg; negative = timing pulled
+    {"KnkLvl1", 0, 1, 0x14, 8, false, 1.0f, 0.0f, 0, 0, 0xC460, true}, // background noise, not a count
+    {"KnkEn1", 0, 2, 0x14, 6, false, 1.0f, 0.0f, 0, 0, 0xC8EA, true}, // energy of the last combustion
+    {"KnkCor2", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E4},
     {"KnkLvl2", 0, 1, BMW_OWN_BLOCK, 0xFF, false, 1.0f, 0.0f, 0, 0, 0xC463, true},
     {"KnkEn2", 0, 2, BMW_OWN_BLOCK, 0xFF, false, 1.0f, 0.0f, 0, 0, 0xC8F0, true},
-    {"KnkCorB", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E2},
+    {"KnkCor3", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E0},
     {"KnkLvl3", 0, 1, BMW_OWN_BLOCK, 0xFF, false, 1.0f, 0.0f, 0, 0, 0xC461, true},
     {"KnkEn3", 0, 2, BMW_OWN_BLOCK, 0xFF, false, 1.0f, 0.0f, 0, 0, 0xC8EC, true},
-    {"KnkCorC", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E4},
+    {"KnkCor4", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E2},
     {"KnkLvl4", 0, 1, BMW_OWN_BLOCK, 0xFF, false, 1.0f, 0.0f, 0, 0, 0xC462, true},
     {"KnkEn4", 0, 2, BMW_OWN_BLOCK, 0xFF, false, 1.0f, 0.0f, 0, 0, 0xC8EE, true},
-    {"KnkCorD", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E6},
+    {"KnkCorAv", 0, 2, BMW_OWN_BLOCK, 0xFF, true, 0.001459144f, 0.0f, 2, 0, 0xC8E6}, // of all cylinders
     {"KnkStart", 0, 1, 0x14, 4, false, 1.0f, 0.0f, 0},        // knock window, degrees
     {"KnkLen", 0, 1, 0x14, 5, false, 1.0f, 0.0f, 0},
-    {"KnockV", 0, 2, 0x14, 0, false, 0.00489f, 0.0f, 3},
+    {"KnockV", 0, 2, 0x14, 0, false, 0.00489f, 0.0f, 3}, // knock sensor, V
 };
 constexpr uint8_t BMW_CATALOG_SIZE = sizeof(BMW_CATALOG) / sizeof(BMW_CATALOG[0]);
 constexpr PickPage BMW_PAGES[] = {{"ENGINE AND AIR", 18}, {"FUEL AND IGNITION", 18}, {"KNOCK", 16}};
+
+// Names used up to 6b7021b, which may still be in KCONFIG.TXT. Logs made then have them too.
+struct RenamedParam {
+  const char *before;
+  const char *now;
+};
+constexpr RenamedParam BMW_RENAMED[] = {
+    {"KnockCor", "KnkCor1"}, {"KnkCorA", "KnkCor3"},  {"KnkCorB", "KnkCor4"}, {"KnkCorC", "KnkCor2"},
+    {"KnkCorD", "KnkCorAv"}, {"KnockLvl", "KnkLvl1"}, {"KnockEn", "KnkEn1"},
+};
+
+inline const char *bmwCurrentName(const char *name) {
+  for (const RenamedParam &r : BMW_RENAMED) {
+    if (strcasecmp(name, r.before) == 0) {
+      return r.now;
+    }
+  }
+  return name;
+}
 
 // The number at p, high byte first, before scaling.
 inline int32_t bmwRaw(const PidCatalogEntry *entry, const uint8_t *p) {

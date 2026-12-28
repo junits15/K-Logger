@@ -142,7 +142,7 @@ Places that fit the data blocks at engine off, warm idle and about 2,100 rpm, wi
 | 0xC8EA-0xC8F1 | 2 each | Knock energy, one per cylinder |
 
 These came from three snapshots. See below for the check with changing revs. The knock correction was 0
-throughout, so its place is unknown.
+throughout, so its place was not found this way.
 
 A read costs about 36 ms of waiting plus 18 ms of framing before any data, so scattered values are not
 much cheaper than blocks. The best mix found is block 0x14, 0xC9AC-0xC9B9 (air mass and MAP), and RPM and
@@ -193,7 +193,7 @@ Tests with several values, engine off. The standard and the development session 
 | Memory reads (service 0x23) during the session | refused, code 0x12 |
 
 So there is one list, described in one request: `2C F0`, then `03 <position> <length> 00 <high> <low>` for
-each value. A list of 19 values (29 bytes) works, also with the engine running. The limit is not known.
+each value. A list of 26 values works, also with the engine running. The limit is not known.
 BMW logging tries all values, then fewer.
 
 ### Where the data blocks get their values
@@ -229,7 +229,7 @@ and holds a pointer to the table of the next block. So `2C F0 01 01 28 17 00` re
   and not that of the others (0.24 at most). So 0xC460 + n goes with 0xC8EA + 2n. Which cylinder is
   which is still assumed.
 - The closed loop flag stayed 1, even at full throttle. In the log before, it went to 0 at times after
-  fuel cut. Do not rely on it yet.
+  fuel cut.
 
 Knock correction was not 0 only after the four fast openings to full throttle. It looks like a preset
 reaction to the throttle (tip-in retard), not to knock:
@@ -245,13 +245,60 @@ times its usual value.
 For a standalone ECU: do not put this correction in the base ignition map, take timing for that map from
 steady load only, and set up tip-in retard on its own.
 
-0xC8E0 to 0xC8E7 follow the knock correction in memory and were 0 whenever it was. They are logged as
-`KnkCorA` to `KnkCorD`, because they may be the correction of each cylinder. That is a guess. It is also
-possible that 0xC8DE is cylinder 1 and the next three are the others, as with the knock energy.
+### First road logs (2026-12-23)
+Two drives, 276 s with 13 values from the ECU (11.4 rows a second) and 371 s with 26 (8.6). The car is fully
+factory, runs on 93 octane and had no knock trouble codes.
+
+- Speed (block 0x18 byte 1, 0xC5F8) is in km/h. Engine speed divided by it falls into four bands: 115.4,
+  69.8, 50.0 and 40.7. The overall ratios of gears 1 to 4 in the 2004 to 2006 gearbox are 12.789, 7.793, 5.651
+  and 4.615, which gives a tyre circumference of 1.85 to 1.89 m. The stock sizes are 1.94 to 1.95 m
+  unloaded. Not compared with GPS.
+- The words after 0xC8DE are the knock correction of the other cylinders, in the same order as the energies:
+
+| Address | Value | Name | Old name |
+| --- | --- | --- | --- |
+| 0xC8DE | Knock correction of cylinder 1 | `KnkCor1` | `KnockCor` |
+| 0xC8E0 | Cylinder 3 | `KnkCor3` | `KnkCorA` |
+| 0xC8E2 | Cylinder 4 | `KnkCor4` | `KnkCorB` |
+| 0xC8E4 | Cylinder 2 | `KnkCor2` | `KnkCorC` |
+| 0xC8E6 | Average of the four | `KnkCorAv` | `KnkCorD` |
+| 0xC460 | Knock noise of cylinder 1 | `KnkLvl1` | `KnockLvl` |
+| 0xC8EA | Knock energy of cylinder 1 | `KnkEn1` | `KnockEn` |
+
+- 0xC8E6 is the average to within 0.01 deg in all 214 rows with a correction. A jump in the energy of cylinder 2
+  (18,438) came in the same row as a correction of 0xC8E4 alone. Which cylinder is which still assumes the
+  firing order.
+- `Ign` includes the average correction: at full throttle it follows `KnkCorAv` one to one (44 rows).
+- At steady full throttle in 2nd gear the ECU pulled up to 8.2 deg on cylinders 1 and 2 above 5,800 rpm and 6.0
+  on cylinder 3, none on 4. Part of it (3.7, 3.7, 2.6 and 0) stayed for the next pulls and faded slowly. So
+  it is not tip-in retard. Whether the ECU heard knock or other noise is not known.
+- Tip-in retard is mostly 1.5 to 4.5 deg, about equal on all cylinders, on top of what stayed.
+- Injection takes the whole of the two revolutions (100%) from 6,700 rpm. Lambda was 0.75 to 0.83 there.
+- At full throttle lambda was 0.95 to 1.0 from 2,000 to 3,700 rpm and 0.80 to 0.88 above 4,000.
+- The closed loop flag stayed 1 at full throttle, with a short term trim of exactly 0.
+
+### The slow fifth row (2026-12-24)
+In both road logs every fifth row took 75 to 82 ms longer. That was `ThrDeg`: it only ever changed in that
+row (499 of 499 and 507 of 507 changes), so it was not in the list and came from data block 0x13. All other
+values changed in every row. Without it the rows take about 73 and 100 ms.
+
+Why its address was not found is not known, because the logger did not record it. It is in none of the
+memory that can be read (0xC000 to 0xD7FF, 0xE000 to 0xE7FF, 0xF600 to 0xFDFF), but the ECU's list also
+takes other places: ignition cylinder 1 is at 0xF482. Block 0x13 needed the longest table read, 48 bytes,
+where 40 is the longest known to work, and one odd address made the logger drop the whole table. In a
+simulated ECU both give the same slow fifth row.
+
+Changes, tested with the simulated ECU only:
+- Tables are read only as far as needed (28 bytes for `ThrDeg`), and one odd address no longer drops the rest.
+- If a value is still left over, the logger makes the list from data block bytes instead of addresses:
+  `2C F0`, then `01 <position> <length> <block> <byte>` for each. The ECU then looks up the places itself. Values
+  in no data block are read as the memory after one that is: 0xC8DE for the corrections, 0xC460 for the
+  noise levels, 0xC8EA for the energies and 0xC40F for `Ign`. It keeps this list only if fewer values are left.
+- `BMWLIST.TXT` shows which tables were read, and what they hold for a value that was left out.
+- The rate should be about 13 rows a second with the 13 values of the first log and 9.8 with the 26 of the second.
 
 ### Next steps
-1. Check speed (block 0x18 byte 1) while driving.
-2. Log a steady full-throttle pull under load, to see the knock correction without a throttle stab.
-3. Log `KnkCorA` to `KnkCorD` with fast throttle openings, to see what they are.
-4. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+1. Log a warm full-throttle pull in 3rd gear with all knock values.
+2. Compare speed with GPS.
+3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
