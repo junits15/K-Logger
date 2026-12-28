@@ -320,7 +320,7 @@ changes to it if a value differs from its data block when connecting. Here that 
 read 2.25 kg/h with the engine off and 0 in the other logs. `BMWLIST.TXT` of that log was not kept.
 
 ### The slow fifth row, checked (2026-12-28)
-`ThrDeg` is now in the list, at 0xF562, and changes in all five row positions. Rows take 80 ms with 14 values
+`ThrDeg` is now in the list, at 0xF562 (`ThrPos` at 0xF3DF), and changes in all five row positions. Rows take 80 ms with 14 values
 from the ECU, 12.4 a second.
 
 ### Pauses while saving (2026-12-28)
