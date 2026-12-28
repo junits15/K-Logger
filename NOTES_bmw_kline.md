@@ -229,8 +229,7 @@ and holds a pointer to the table of the next block. So `2C F0 01 01 28 17 00` re
 - Each cylinder's knock noise follows its own knock energy (correlation of the changes 0.95 to 0.97)
   and not that of the others (0.24 at most). So 0xC460 + n goes with 0xC8EA + 2n. Which cylinder is
   which is still assumed.
-- The closed loop flag stayed 1, even at full throttle. In the log before, it went to 0 at times after
-  fuel cut.
+- The closed loop flag stayed 1 here, but it was not live: see "The closed loop flag" below.
 
 Knock correction was not 0 only after the four fast openings to full throttle. It looks like a preset
 reaction to the throttle (tip-in retard), not to knock:
@@ -276,7 +275,7 @@ factory, runs on 93 octane and had no knock trouble codes.
 - Tip-in retard is mostly 1.5 to 4.5 deg, about equal on all cylinders, on top of what stayed.
 - Injection takes the whole of the two revolutions (100%) from 6,700 rpm. Lambda was 0.75 to 0.83 there.
 - At full throttle lambda was 0.95 to 1.0 from 2,000 to 3,700 rpm and 0.80 to 0.88 above 4,000.
-- The closed loop flag stayed 1 at full throttle, with a short term trim of exactly 0.
+- The short term trim was exactly 0 at full throttle in 97 of 99 rows. The closed loop flag was not live.
 
 ### The slow fifth row (2026-12-24)
 In both road logs every fifth row took 75 to 82 ms longer. That was `ThrDeg`: it only ever changed in that
@@ -352,6 +351,36 @@ Rows now wait in memory for a task of their own to save them, so a slow card doe
 simulated card and stalls of 0.5 s the longest pass went from 521 to 22 ms, with no rows lost. On the car,
 31 minutes of logs in six files had no gap over 0.11 s. Most older logs had no pauses either, so that is a good
 sign and not proof.
+
+### The closed loop flag (2026-12-28)
+0xC4B1, the place that the ECU's table gives for the flags in block 0x11, is a copy. The ECU seems to fill it
+only when block 0x11 is requested:
+
+- Read from the list, it never changed in any of 11 logs: always 1 in three, always 0 in eight (42,236 rows in
+  all). Those have full throttle, fuel cut and long stretches with a moving trim. The value is
+  that of the last check against block 0x11, which is the only time the logger asked for that block.
+- Read from block 0x11, it does change. On 2026-12-23 it went to 0 after fuel cut and back to 1 three times. In the
+  first log of 2026-12-28 (6b7021b or older) it went from 0 to 1 while warming up; the length of the rows shows that
+  the logger was asking for the block there.
+- In the memory dumps, 0xC4B1 to 0xC4B4 hold bytes 2 and 3 of block 0x11 and then 4 and 5 of block 0x10, side by
+  side. That looks like a place to put replies together.
+
+So the logger reads on/off flags from their data block. ISTA calls this one "closed loop enable" (LV_LSCL_1).
+
+Confirmed on the car the same day (227aa15, 47 s warm, three full throttle blips, 11.6 rows a second): the flag was 0 in all
+rows at full throttle, and also went to 0 in fuel cut. In 523 of 549 rows it agrees with whether the short term trim
+is 0. The others are within a few rows of a change, because the flag is only read every fifth row, or are a trim passing
+through 0. A longer full throttle pull has not been logged.
+
+### Long term trims (2026-12-28)
+Six logs from 6 to 88 deg C (KLOG_9 to KLOG_14, firmware 3fd9bae). `LTFTadd` was -0.116 ms in all 8,978 rows below
+1,100 rpm, 0 in all 14,600 above 1,700 rpm, and stepped between the two around 1,100 to 1,700 rpm. So its place
+in memory is right and live, and it is the idle trim only. At 2,195 rpm block 0x17 gave
+-6.0% for it and 0xC926 held the same number, without block 0x17 being read in between. In the 227aa15 log `LTFTmul`
+was -6.0% above idle and 0 at idle, the reverse of `LTFTadd`, and both stepped between in the same rows.
+
+The ECU does learn the additive trim: -0.156 to -0.144 ms during the ISTA session of 2026-12-22, -0.116 from 2026-12-23
+to KLOG_14, and -0.136 in the 227aa15 log.
 
 ### Next steps
 1. Log a cold start with `InjTime`, `InjPre`, `RPM`, `MAP`, `AirMass`, `Cool`, `Battery` and `LAMBDA_V`. Start
