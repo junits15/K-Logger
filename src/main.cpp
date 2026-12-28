@@ -172,10 +172,10 @@ constexpr const char *WIFI_NAME = "K-Logger";
 // END OF USER SETTINGS
 // =============================================================================
 
-constexpr uint8_t MAX_LOG_PARAMS = 52;
+constexpr uint8_t MAX_LOG_PARAMS = 53;
 constexpr uint8_t MAX_SHOWN_PARAMS = 12; // what fits on screen
 constexpr size_t SD_BLOCK_SIZE = 4096;   // write to the card in multiples of 512
-constexpr size_t LOG_LINE_MAX = 600;     // 10 digits + 52 params * 11 chars
+constexpr size_t LOG_LINE_MAX = 600;     // 10 digits + 53 params * 11 chars
 
 template <typename T, size_t N> constexpr uint8_t countOf(const T (&)[N]) { return N; }
 
