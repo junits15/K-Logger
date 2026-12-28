@@ -103,6 +103,8 @@ if they differ. **KnkLvl1**, **KnkEn1**, the knock values of cylinders 2 to 4, *
 - **ClLoop** is 1 when the ECU's flag "closed loop enable" is set. It is read every fifth row, about twice a
   second, and takes one extra request (about 60 ms). In logs made with 9d534e9 up to 3fd9bae it can be stuck at 0
   or 1, so do not use it there.
+- **LTFTadd** and **LTFTmul** are the long term trim that the ECU applies at that moment. It uses **LTFTadd** (ms) at
+  idle and **LTFTmul** (%) above it, and the other one is 0, so log both. Each only moves slowly, as the ECU learns.
 - **Speed** is in km/h. It fits the engine speed in gears 1 to 4 to within about 3%.
 - **MAP** is in kPa, as in normal logging. **ThrDeg** is in degrees, not percent.
 

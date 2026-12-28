@@ -300,8 +300,8 @@ Changes, tested with the simulated ECU only:
 0xC4B1, the place that the ECU's table gives for the flags in block 0x11, is a copy. The ECU seems to fill it
 only when block 0x11 is requested:
 
-- Read from the list, it never changed in any log: always 1 in two (3,168 and 434 rows), always 0 in three
-  (5,564, 5,964 and 262 rows). Those have full throttle, fuel cut and long stretches with a moving trim. The value is
+- Read from the list, it never changed in any of 11 logs: always 1 in three, always 0 in eight (42,236 rows in
+  all). Those have full throttle, fuel cut and long stretches with a moving trim. The value is
   that of the last check against block 0x11, which is the only time the logger asked for that block.
 - Read from block 0x11, it does change. On 2026-12-23 it went to 0 after fuel cut and back to 1 three times. In the
   first log of 2026-12-28 (6b7021b or older) it went from 0 to 1 while warming up; the length of the rows shows that
@@ -311,6 +311,14 @@ only when block 0x11 is requested:
 
 So the logger reads on/off flags from their data block. ISTA calls this one "closed loop enable" (LV_LSCL_1). No
 log yet has the live flag at full throttle, so whether it goes to 0 there is not known.
+
+### Long term trims (2026-12-28)
+Six logs from 6 to 88 deg C (KLOG_9 to KLOG_14, firmware 789687d). `LTFTadd` was -0.116 ms in all 8,978 rows below
+1,100 rpm, 0 in all 14,600 above 1,700 rpm, and stepped between the two around 1,100 to 1,700 rpm. So its place
+in memory is right and live, and it is the idle trim only. `LTFTmul` was not logged. At 2,195 rpm block 0x17 gave
+-6.0% for it and 0xC926 held the same number, without block 0x17 being read in between. The additive trim did move
+during the ISTA session of 2026-12-22 (-0.156 to -0.144 ms), but has read -0.116 since 2026-12-23. That may be slow
+learning; it is not known when this ECU learns.
 
 ### Next steps
 1. Log a warm full-throttle pull in 3rd gear with all knock values.
