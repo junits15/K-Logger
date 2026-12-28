@@ -1,6 +1,6 @@
 // K-Line logger for the JC2432W328C.
 //
-// Core 0: logger task  - K-line polling and SD writes (never touches the display).
+// Core 0: logger task  - K-line polling (never touches the display). A second task saves the rows.
 // Core 1: Arduino loop - display and touch (never touches the K-line or SD card).
 // The two sides only share a small snapshot guarded by a spinlock, plus the mode and the
 // requests set by the touch buttons.
@@ -661,7 +661,17 @@ int32_t analogValue(const PidCatalogEntry *entry, uint32_t milliVolts) {
 // ------------------------------------------------------------ logger core ----
 
 OBD9141 obd;
-File logFile;
+File logFile;                    // only touch it while holding SdLock
+std::atomic<bool> logOpen{false}; // the same as logFile being open, but safe to read without the lock
+
+// Rows wait here for the task that saves them, so a slow card does not hold up reading the ECU. Only
+// the logger task adds rows. Taking them out needs SdLock.
+constexpr size_t ROW_QUEUE_SIZE = 8192; // about 4 s of rows or more
+uint8_t rowQueueStorage[ROW_QUEUE_SIZE + 1];
+StaticStreamBuffer_t rowQueueState;
+StreamBufferHandle_t rowQueue;
+uint32_t rowsLost = 0; // in this log, because the queue was full
+
 char sdBuf[SD_BLOCK_SIZE + LOG_LINE_MAX];
 size_t sdLen = 0;
 uint32_t lastSdFlush = 0;
@@ -720,18 +730,33 @@ bool flushSdBuffer(bool syncToCard) {
   return true;
 }
 
+// Moves the waiting rows to the card's buffer, and writes that whenever a block is full.
+bool saveQueuedRows() {
+  while (size_t n = xStreamBufferReceive(rowQueue, sdBuf + sdLen, sizeof(sdBuf) - sdLen, 0)) {
+    sdLen += n;
+    if (sdLen >= SD_BLOCK_SIZE && !flushSdBuffer(false)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void stopLogging(bool error) {
   if (logFile) {
     if (!error) {
-      flushSdBuffer(true);
+      error = !saveQueuedRows() || !flushSdBuffer(true);
     }
     logFile.close();
+    if (rowsLost) {
+      Serial.printf("SD logging: %lu rows lost, the card was too slow\n", (unsigned long)rowsLost);
+    }
     Serial.println(error ? "SD logging: stopped (write error)" : "SD logging: stopped, file closed");
   }
   sdLen = 0;
   if (error) {
     loggingRequested = false;
   }
+  logOpen = false;
   updateShared([&](SharedState &s) {
     s.logging = false;
     s.sdError = error;
@@ -773,6 +798,9 @@ void startLogging() {
   }
   sdBuf[sdLen++] = '\n';
   flushSdBuffer(true);
+  xStreamBufferReset(rowQueue); // rows left by a log that ended with a write error
+  rowsLost = 0;
+  logOpen = true;
 
   Serial.printf("SD init: OK, logging to %s\n", path);
   updateShared([&](SharedState &s) {
@@ -783,36 +811,33 @@ void startLogging() {
   });
 }
 
-// Applies the UI's start/stop request; only called while the K-line is up.
-void serviceLoggingRequest() {
-  bool wanted = loggingRequested && appMode == runMode && isLogMode(runMode);
-  bool active = logFile;
-  if (wanted && !active) {
-    startLogging();
-  } else if (!wanted && active) {
-    stopLogging(false);
+bool loggingWanted() { return loggingRequested && appMode == runMode && isLogMode(runMode); }
+
+// Leaves a row for sdWriterTask(). Never waits.
+void queueRow(const char *line, size_t n) {
+  if (xStreamBufferSpacesAvailable(rowQueue) < n) {
+    rowsLost++; // all of the row, never a part
+    return;
   }
+  xStreamBufferSend(rowQueue, line, n, 0);
 }
 
-void appendRow(const char *line, size_t n) {
-  if (sdLen + n > sizeof(sdBuf)) {
-    if (!flushSdBuffer(false)) {
-      stopLogging(true);
-      return;
-    }
-  }
-  memcpy(sdBuf + sdLen, line, n);
-  sdLen += n;
+// Saves the queued rows. Its priority is below that of the logger task, which shares its core.
+constexpr uint32_t SD_WRITER_INTERVAL_MS = 50;
 
-  // Write full blocks as they fill; sync to the card on a timer.
-  if (sdLen >= SD_BLOCK_SIZE) {
-    if (!flushSdBuffer(false)) {
-      stopLogging(true);
-      return;
+void sdWriterTask(void *) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(SD_WRITER_INTERVAL_MS));
+    if (!logOpen) {
+      continue;
     }
-  }
-  if (millis() - lastSdFlush >= SD_FLUSH_INTERVAL_MS) {
-    if (!flushSdBuffer(true)) {
+    SdLock lock;
+    if (!logFile) {
+      continue;
+    }
+    // Write full blocks as they fill; sync to the card on a timer.
+    if (!saveQueuedRows() ||
+        (millis() - lastSdFlush >= SD_FLUSH_INTERVAL_MS && !flushSdBuffer(true))) {
       stopLogging(true);
     }
   }
@@ -1014,11 +1039,8 @@ PassResult pollOnce(uint32_t passIndex) {
   }
   line[n++] = '\n';
 
-  if (logFile) {
-    SdLock lock;
-    if (logFile) {
-      appendRow(line, n);
-    }
+  if (logOpen) {
+    queueRow(line, n);
   }
   return result;
 }
@@ -1169,9 +1191,11 @@ private:
 // Call when the ECU stops answering. Recording never resumes by itself.
 void handleLinkLost() {
   Serial.println("K-line: link LOST, will retry");
-  if (logFile) {
+  if (logOpen) {
     SdLock lock;
-    stopLogging(false);
+    if (logFile) { // it may just have ended with a write error
+      stopLogging(false);
+    }
   }
   loggingRequested = false;
   updateShared([](SharedState &s) {
@@ -1182,9 +1206,19 @@ void handleLinkLost() {
   });
 }
 
+// Applies the UI's start/stop request; only called while the K-line is up. It runs on every pass, so it
+// takes the lock only if there is something to do: the card may be busy with a save.
 void applyLoggingRequest() {
+  if (loggingWanted() == logOpen) {
+    return;
+  }
   SdLock lock;
-  serviceLoggingRequest();
+  const bool wanted = loggingWanted(); // a write error may just have ended the log
+  if (wanted && !logFile) {
+    startLogging();
+  } else if (!wanted && logFile) {
+    stopLogging(false);
+  }
 }
 
 // ----------------------------------------------------------- BMW modes ----
@@ -1745,7 +1779,7 @@ bool startTransfer() {
   LogServerHooks hooks = {};
   hooks.cardMutex = sdMutex;
   hooks.cardReady = [] {
-    return appMode == AppMode::WifiLink && !logFile && snapshot().sdMounted;
+    return appMode == AppMode::WifiLink && !logOpen && snapshot().sdMounted;
   };
   // Only what logging and BMW TEST save. That leaves out the settings, the reports that the logger
   // writes again by itself, and anything else on the card.
@@ -2956,6 +2990,7 @@ void setup() {
   Serial.printf("Version %s\n", runningFirmwareVersion());
 
   sdMutex = xSemaphoreCreateMutex();
+  rowQueue = xStreamBufferCreateStatic(ROW_QUEUE_SIZE + 1, 1, rowQueueStorage, &rowQueueState);
   paramMutex = xSemaphoreCreateMutex();
   initIndicators();
 
@@ -2985,6 +3020,7 @@ void setup() {
 
   // Logger runs on core 0; the Arduino loop (UI) stays on core 1.
   xTaskCreatePinnedToCore(loggerTask, "logger", 8192, nullptr, 3, nullptr, 0);
+  xTaskCreatePinnedToCore(sdWriterTask, "sdwrite", 4096, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(sdMonitorTask, "sdmon", 4096, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(transferTask, "transfer", 6144, nullptr, 2, nullptr, 0);
   Serial.println("=== Ready ===");

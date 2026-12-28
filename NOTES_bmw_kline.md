@@ -325,8 +325,11 @@ from the ECU, 12.4 a second.
 
 ### Pauses while saving (2026-12-28)
 One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
-between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waits for the card. Two stretches of about
+between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waited for the card. Two stretches of about
 70 s had them, the rest of the log did not. Why the card was slow then is not known.
+
+Rows now wait in memory for a task of their own to save them, so a slow card does not hold up reading. With a
+simulated card and stalls of 0.5 s the longest pass went from 521 to 22 ms, with no rows lost.
 
 The same table puts the pre-injection time at 0xF4FC. It was 0 in all five tests with the engine off, and
 12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). It may be

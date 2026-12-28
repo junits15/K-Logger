@@ -307,13 +307,15 @@ millis,RPM,Timing,Throttle,MAP,LAMBDA_V,LAMBDA,AFR,Load,STFT1,LTFT1,Speed,Cool
 
 - K-line values are logged to tenths, except MAF (hundredths) and FuelSys (a whole number).
   Lambda volts and lambda are logged to 3 decimal places, and AFR to 2.
+- If the card is slow to save, rows wait in memory (8 KB, about 4 s or more), so reading the ECU goes on. If
+  the card takes longer than that, whole rows are left out. They show as a jump in `millis`.
 - A slow parameter repeats its last reading on passes where it was not read
   (`SLOW_PARAM_REPEAT_LAST`). A failed read leaves its cell empty.
 
 ## How it works
 
-- **Core 0** runs the logger task (K-line polling and SD writes) and an SD monitor task that
-  detects card removal and insertion. A third task turns Wi-Fi and the web server on and off.
+- **Core 0** runs the logger task (K-line polling), a task that saves its rows to the SD card, and an SD
+  monitor task that detects card removal and insertion. A fourth task turns Wi-Fi and the web server on and off.
 - **Core 1** runs the Arduino loop: display, touch and the status LED.
 - The two sides share only a small snapshot behind a spinlock, plus the mode and the
   requests made with the touch buttons.
