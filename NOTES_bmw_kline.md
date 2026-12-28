@@ -319,21 +319,9 @@ itself. Its rows took 88.7 ms against 80.4; a simulated ECU gives 8 ms more for 
 changes to it if a value differs from its data block when connecting. Here that was probably the air mass, which
 read 2.25 kg/h with the engine off and 0 in the other logs. `BMWLIST.TXT` of that log was not kept.
 
-### The slow fifth row, checked (2026-12-28)
-`ThrDeg` is now in the list, at 0xF562 (`ThrPos` at 0xF3DF), and changes in all five row positions. Rows take 80 ms with 14 values
-from the ECU, 12.4 a second.
-
-### Pauses while saving (2026-12-28)
-One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
-between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waited for the card. Two stretches of about
-70 s had them, the rest of the log did not. Why the card was slow then is not known.
-
-Rows now wait in memory for a task of their own to save them, so a slow card does not hold up reading. With a
-simulated card and stalls of 0.5 s the longest pass went from 521 to 22 ms, with no rows lost.
-
 The same table puts the pre-injection time at 0xF4FC. It was 0 in all five tests with the engine off, and
-12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). It may be
-the priming pulse of the last start. That is not confirmed. `InjPre` logs it.
+12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). `InjPre`
+logs it.
 
 The engine speed reads 0 for about the first half second of cranking, judged by when MAP starts to move.
 
@@ -350,6 +338,20 @@ appeared in the same row as the first injection time, 0.14 to 0.35 s before the 
 
 So it depends on temperature and is set when the start begins, which fits a priming pulse. The battery voltage
 was not logged, and may be part of these times.
+
+### The slow fifth row, checked (2026-12-28)
+`ThrDeg` is now in the list, at 0xF562 (`ThrPos` at 0xF3DF), and changes in all five row positions. Rows take 80 ms with 14 values
+from the ECU, 12.4 a second.
+
+### Pauses while saving (2026-12-28)
+One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
+between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waited for the card. Two stretches of about
+70 s had them, the rest of the log did not. Why the card was slow then is not known.
+
+Rows now wait in memory for a task of their own to save them, so a slow card does not hold up reading. With a
+simulated card and stalls of 0.5 s the longest pass went from 521 to 22 ms, with no rows lost. On the car,
+31 minutes of logs in six files had no gap over 0.11 s. Most older logs had no pauses either, so that is a good
+sign and not proof.
 
 ### Next steps
 1. Log a cold start with `InjTime`, `InjPre`, `RPM`, `MAP`, `AirMass`, `Cool`, `Battery` and `LAMBDA_V`. Start
