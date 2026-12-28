@@ -318,18 +318,9 @@ itself. Its rows took 88.7 ms against 80.4; a simulated ECU gives 8 ms more for 
 changes to it if a value differs from its data block when connecting. Here that was probably the air mass, which
 read 2.25 kg/h with the engine off and 0 in the other logs. `BMWLIST.TXT` of that log was not kept.
 
-### The slow fifth row, checked (2026-12-28)
-`ThrDeg` is now in the list, at 0xF562 (`ThrPos` at 0xF3DF), and changes in all five row positions. Rows take 80 ms with 14 values
-from the ECU, 12.4 a second.
-
-### Pauses while saving (2026-12-28)
-One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
-between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waits for the card. Two stretches of about
-70 s had them, the rest of the log did not. Why the card was slow then is not known.
-
 The same table puts the pre-injection time at 0xF4FC. It was 0 in all five tests with the engine off, and
-12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). It may be
-the priming pulse of the last start. That is not confirmed. `InjPre` logs it.
+12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). `InjPre`
+logs it.
 
 The engine speed reads 0 for about the first half second of cranking, judged by when MAP starts to move.
 
@@ -346,6 +337,20 @@ appeared in the same row as the first injection time, 0.14 to 0.35 s before the 
 
 So it depends on temperature and is set when the start begins, which fits a priming pulse. The battery voltage
 was not logged, and may be part of these times.
+
+### The slow fifth row, checked (2026-12-28)
+`ThrDeg` is now in the list, at 0xF562 (`ThrPos` at 0xF3DF), and changes in all five row positions. Rows take 80 ms with 14 values
+from the ECU, 12.4 a second.
+
+### Pauses while saving (2026-12-28)
+One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
+between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waited for the card. Two stretches of about
+70 s had them, the rest of the log did not. Why the card was slow then is not known.
+
+Rows now wait in memory for a task of their own to save them, so a slow card does not hold up reading. With a
+simulated card and stalls of 0.5 s the longest pass went from 521 to 22 ms, with no rows lost. On the car,
+31 minutes of logs in six files had no gap over 0.11 s. Most older logs had no pauses either, so that is a good
+sign and not proof.
 
 ### The closed loop flag (2026-12-28)
 0xC4B1, the place that the ECU's table gives for the flags in block 0x11, is a copy. The ECU seems to fill it
@@ -368,7 +373,7 @@ is 0. The others are within a few rows of a change, because the flag is only rea
 through 0. A longer full throttle pull has not been logged.
 
 ### Long term trims (2026-12-28)
-Six logs from 6 to 88 deg C (KLOG_9 to KLOG_14, firmware 789687d). `LTFTadd` was -0.116 ms in all 8,978 rows below
+Six logs from 6 to 88 deg C (KLOG_9 to KLOG_14, firmware 3fd9bae). `LTFTadd` was -0.116 ms in all 8,978 rows below
 1,100 rpm, 0 in all 14,600 above 1,700 rpm, and stepped between the two around 1,100 to 1,700 rpm. So its place
 in memory is right and live, and it is the idle trim only. At 2,195 rpm block 0x17 gave
 -6.0% for it and 0xC926 held the same number, without block 0x17 being read in between. In the 227aa15 log `LTFTmul`
