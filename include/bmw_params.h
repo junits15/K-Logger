@@ -34,8 +34,9 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"Battery", 0, 1, 0x18, 0, false, 0.11294118f, 0.0f, 2, 0, 0xC5EF}, // V
     {"Altern", 0, 2, 0x11, 5, false, 0.001525902f, 0.0f, 1}, // % alternator load
     {"AcPress", 0, 2, 0x13, 8, false, 0.15686275f, 0.0f, 1}, // bar
-    // Fuel and ignition
-    {"InjTime", 0, 2, 0x19, 4, false, 0.0039999542f, 0.0f, 3, 0, 0xCBAC}, // ms
+    // Fuel
+    {"InjTime", 0, 2, 0x19, 4, false, 0.0039999542f, 0.0f, 3, 0, 0xCBEC}, // ms; 0xCBAC stays 0 in cranking
+    {"InjPre", 0, 2, 0x19, 0, false, 0.016f, 0.0f, 3}, // ms, maybe the priming pulse (unconfirmed)
     {"LAMBDA", PID_ANALOG_LAMBDA_RATIO, 0},
     {"AFR", PID_ANALOG_AFR, 0},
     {"LAMBDA_V", PID_ANALOG_LAMBDA, 0},
@@ -47,6 +48,7 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"LTFTadd", 0, 2, 0x17, 6, true, 0.004f, 0.0f, 3, 0, 0xC928}, // ms, 0 off idle
     {"LTFTmul", 0, 2, 0x17, 10, true, 0.001525902f, 0.0f, 1, 0, 0xC926}, // %, 0 at idle
     {"Purge", 0, 1, 0x18, 8, false, 0.39215686f, 0.0f, 1, 0, 0xC359},    // %, probably the tank vent valve
+    // Ignition
     {"Ign1", 0, 1, 0x14, 9, false, -0.375f, 72.0f, 2}, // deg before TDC, by cylinder
     {"Ign2", 0, 1, 0x14, 10, false, -0.375f, 72.0f, 2},
     {"Ign3", 0, 1, 0x14, 11, false, -0.375f, 72.0f, 2},
@@ -73,7 +75,8 @@ constexpr PidCatalogEntry BMW_CATALOG[] = {
     {"KnockV", 0, 2, 0x14, 0, false, 0.00489f, 0.0f, 3}, // knock sensor, V
 };
 constexpr uint8_t BMW_CATALOG_SIZE = sizeof(BMW_CATALOG) / sizeof(BMW_CATALOG[0]);
-constexpr PickPage BMW_PAGES[] = {{"ENGINE AND AIR", 18}, {"FUEL AND IGNITION", 18}, {"KNOCK", 16}};
+constexpr PickPage BMW_PAGES[] = {
+    {"ENGINE AND AIR", 18}, {"FUEL", 13}, {"IGNITION", 6}, {"KNOCK", 16}};
 
 // Names used up to 6b7021b, which may still be in KCONFIG.TXT. Logs made then have them too.
 struct RenamedParam {

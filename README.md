@@ -91,6 +91,10 @@ a value, the logger compares it with the same value in the ECU's data blocks, an
 if they differ. **KnkLvl1**, **KnkEn1**, the knock values of cylinders 2 to 4, **KnkCorAv** and
 **Ign** can't be checked this way. `BMWLIST.TXT` on the card shows how each value was last read.
 
+- **InjTime** is the injection time in ms. Logs made with version b839103 or older can show 0 while
+  cranking, because it was read from a copy that the ECU seems to update only once the engine runs.
+- **InjPre** is what the ECU calls pre-injection time, in ms. It was 0 before a start and then stayed at
+  about 12.3 with the engine warm. It may be the priming pulse at the start, but that is not confirmed.
 - **AirMass** is the ECU's own calculation in kg/h; the engine has no air mass meter.
 - **KnkCor1** to **KnkCor4** are the ignition correction for knock of each cylinder. Negative means timing
   was pulled. That is not proof of knock: the ECU also pulls timing when the throttle is opened fast
@@ -132,7 +136,7 @@ name shows its number. The first 12 (green) are on the logging screen, left to r
 top left, 2 is top right, 3 is below 1. The rest (blue) are only in the log. To choose a new order, tap
 **CLEAR** and then the names. A name that is turned off and on again goes to the end.
 
-In BMW logging mode this edits the BMW list, which has three pages: engine and air, fuel and ignition,
+In BMW logging mode this edits the BMW list, which has four pages: engine and air, fuel, ignition,
 and knock. A third button at the bottom turns the page.
 
 ### Code scan mode

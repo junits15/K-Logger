@@ -71,6 +71,7 @@ Value = raw x factor + offset. Bytes count from the start of the payload, high b
 | Block | Bytes | Value | Factor | Offset | Unit | Basis |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0x16 | 0-1 | Air mass (MAF_KGH) | 0.25 | 0 | kg/h | ISTA |
+| 0x19 | 0-1 | Pre-injection time (TIPR) | 0.016 | 0 | ms | order |
 | 0x19 | 4-5 | Injection time (TI_V_000) | 0.0039999542 | 0 | ms | ISTA |
 | 0x14 | 0-1 | Knock sensor voltage (KNKS_BAS) | 0.00489 | 0 | V | ISTA |
 | 0x14 | 2-3 | Knock ignition correction (IGA_CYL_KNK0, signed) | 0.001459144 | 0 | deg | ISTA |
@@ -296,6 +297,56 @@ Changes, tested with the simulated ECU only:
 - `BMWLIST.TXT` shows which tables were read, and what they hold for a value that was left out.
 - The rate should be about 13 rows a second with the 13 values of the first log and 9.8 with the 26 of the second.
 
+### Injection time while cranking (2026-12-28)
+Injection time in the logged starts, all from 0xCBAC except where noted:
+
+| Coolant | While cranking |
+| --- | --- |
+| 5 C | 0 until 1,335 rpm, then 10.6 ms |
+| 25 C | 0 until 1,008 rpm, then 8.0 ms |
+| 36 C | 0 until 1,087 rpm, then 7.4 ms |
+| 47 C | 0 until 985 rpm, then 6.9 ms |
+| 75 C (data block 0x19) | 10.9 and 11.9 ms while the engine speed still read 0 |
+| 86 C (see below) | 10.9 ms while the engine speed still read 0, then 10.4 ms |
+
+Engine speed and air mass changed in the same replies, so the link was not the cause. 0xCBAC is a copy that is
+not updated while cranking. The ECU's table for block 0x19 names **0xCBEC**, which was equal to 0xCBAC in all
+35 rounds with the engine running. `InjTime` now comes from 0xCBEC.
+
+The start at 86 C was almost certainly read with the list by data block, where the ECU looks up 0xCBEC
+itself. Its rows took 88.7 ms against 80.4; a simulated ECU gives 8 ms more for that list. The logger
+changes to it if a value differs from its data block when connecting. Here that was probably the air mass, which
+read 2.25 kg/h with the engine off and 0 in the other logs. `BMWLIST.TXT` of that log was not kept.
+
+### The slow fifth row, checked (2026-12-28)
+`ThrDeg` is now in the list, at 0xF562 (`ThrPos` at 0xF3DF), and changes in all five row positions. Rows take 80 ms with 14 values
+from the ECU, 12.4 a second.
+
+### Pauses while saving (2026-12-28)
+One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
+between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waits for the card. Two stretches of about
+70 s had them, the rest of the log did not. Why the card was slow then is not known.
+
+The same table puts the pre-injection time at 0xF4FC. It was 0 in all five tests with the engine off, and
+12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). It may be
+the priming pulse of the last start. That is not confirmed. `InjPre` logs it.
+
+The engine speed reads 0 for about the first half second of cranking, judged by when MAP starts to move.
+
+Later the same day, read from 0xCBEC, all five logged starts showed the injection time while cranking. `InjPre`
+appeared in the same row as the first injection time, 0.14 to 0.35 s before the engine speed, and then stayed:
+
+| Coolant | `InjPre` | `InjTime`, first | `InjTime`, highest while cranking |
+| --- | --- | --- | --- |
+| 6.8 C | 21.5 ms | 20.1 ms | 24.1 ms |
+| 54.0 C | 12.7 ms | 11.5 ms | 15.2 ms |
+| 69.0 C | 12.4 ms | 10.9 ms | 12.6 ms |
+| 75.8 C | 12.3 ms | 10.9 ms | 11.8 ms |
+| 81.8 C | 12.3 ms | 10.9 ms | 11.0 ms |
+
+So it depends on temperature and is set when the start begins, which fits a priming pulse. The battery voltage
+was not logged, and may be part of these times.
+
 ### The closed loop flag (2026-12-28)
 0xC4B1, the place that the ECU's table gives for the flags in block 0x11, is a copy. The ECU seems to fill it
 only when block 0x11 is requested:
@@ -327,7 +378,9 @@ The ECU does learn the additive trim: -0.156 to -0.144 ms during the ISTA sessio
 to KLOG_14, and -0.136 in the 227aa15 log.
 
 ### Next steps
-1. Log a warm full-throttle pull in 3rd gear with all knock values.
-2. Compare speed with GPS.
-3. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
+1. Log a cold start with `InjTime`, `InjPre`, `RPM`, `MAP`, `AirMass`, `Cool`, `Battery` and `LAMBDA_V`. Start
+   recording before cranking.
+2. Log a warm full-throttle pull in 3rd gear with all knock values.
+3. Compare speed with GPS.
+4. The EDIABAS file lists a 62.5k baud session, but only for programming. Do not use
    it for logging until it is understood.
