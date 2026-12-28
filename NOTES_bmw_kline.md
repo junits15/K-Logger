@@ -299,17 +299,34 @@ Changes, tested with the simulated ECU only:
 - The rate should be about 13 rows a second with the 13 values of the first log and 9.8 with the 26 of the second.
 
 ### Injection time while cranking (2026-12-28)
-Two starts in the logs of 2026-12-23 differ:
+Injection time in the logged starts, all from 0xCBAC except where noted:
 
-| Log | Coolant | Source | While cranking |
-| --- | --- | --- | --- |
-| KLOG_3 | 75 C | data block 0x19 | 10.9 and 11.9 ms while the engine speed still read 0 |
-| KLOG_2 (drive) | 47 C | memory 0xCBAC | 0 at 235 and 511 rpm, then 6.9 ms at 985 rpm |
+| Coolant | While cranking |
+| --- | --- |
+| 5 C | 0 until 1,335 rpm, then 10.6 ms |
+| 25 C | 0 until 1,008 rpm, then 8.0 ms |
+| 36 C | 0 until 1,087 rpm, then 7.4 ms |
+| 47 C | 0 until 985 rpm, then 6.9 ms |
+| 75 C (data block 0x19) | 10.9 and 11.9 ms while the engine speed still read 0 |
+| 86 C (see below) | 10.9 ms while the engine speed still read 0, then 10.4 ms |
 
-In KLOG_2 engine speed and air mass changed in the same reply, so the link was not the cause. 0xCBAC seems to
-be a copy that is only updated once the engine runs. The ECU's table for block 0x19 names **0xCBEC**, which
-was equal to 0xCBAC in all 35 rounds with the engine running. `InjTime` now comes from 0xCBEC. The two have
-not been compared in the same start.
+Engine speed and air mass changed in the same replies, so the link was not the cause. 0xCBAC is a copy that is
+not updated while cranking. The ECU's table for block 0x19 names **0xCBEC**, which was equal to 0xCBAC in all
+35 rounds with the engine running. `InjTime` now comes from 0xCBEC.
+
+The start at 86 C was almost certainly read with the list by data block, where the ECU looks up 0xCBEC
+itself. Its rows took 88.7 ms against 80.4; a simulated ECU gives 8 ms more for that list. The logger
+changes to it if a value differs from its data block when connecting. Here that was probably the air mass, which
+read 2.25 kg/h with the engine off and 0 in the other logs. `BMWLIST.TXT` of that log was not kept.
+
+### The slow fifth row, checked (2026-12-28)
+`ThrDeg` is now in the list, at 0xF562, and changes in all five row positions. Rows take 80 ms with 14 values
+from the ECU, 12.4 a second.
+
+### Pauses while saving (2026-12-28)
+One log had 59 pauses of up to 0.9 s, mostly 0.49 s. They come every 2 s plus the pause, which is the time
+between saves to the card (`SD_FLUSH_INTERVAL_MS`). Reading the ECU waits for the card. Two stretches of about
+70 s had them, the rest of the log did not. Why the card was slow then is not known.
 
 The same table puts the pre-injection time at 0xF4FC. It was 0 in all five tests with the engine off, and
 12.26 to 12.46 ms, constant within each test, in all six with it running (coolant 62 to 87 C). It may be
